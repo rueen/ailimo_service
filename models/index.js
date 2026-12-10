@@ -47,6 +47,9 @@ db.Equipment = require('./Equipment')(sequelize);
 db.EquipmentReservation = require('./EquipmentReservation')(sequelize);
 db.EquipmentTimeSlot = require('./EquipmentTimeSlot')(sequelize);
 
+// 订单价格日志（调价审计，各计价业务共用）
+db.OrderPriceLog = require('./OrderPriceLog')(sequelize);
+
 // 笼位预约模型
 db.Cage = require('./Cage')(sequelize);
 db.CageRoom = require('./CageRoom')(sequelize);

@@ -14,6 +14,11 @@ module.exports = {
   // Sequelize配置
   dialect: 'mysql',
   timezone: '+08:00',
+
+  // DECIMAL（金额、折扣）及 SUM 结果以 Number 返回，而不是字符串
+  dialectOptions: {
+    decimalNumbers: true
+  },
   
   // 连接池配置
   pool: {

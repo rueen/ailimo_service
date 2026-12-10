@@ -4,6 +4,10 @@
 const db = require('../../models');
 const logger = require('../../config/logger');
 const { Op } = require('sequelize');
+const pricingService = require('../common/pricingService');
+const priceLogService = require('../common/priceLogService');
+const { parseEquipmentTimeSlots } = require('../../utils/equipmentTimeSlot');
+const { parseAmount, isBlank } = require('../../utils/money');
 
 /**
  * 获取设备列表
@@ -64,8 +68,13 @@ const getEquipmentDetail = async (id) => {
  */
 const createEquipment = async (data) => {
   try {
-    const { name, details } = data;
-    const equipment = await db.Equipment.create({ name, details });
+    const { name, details, status } = data;
+    const equipment = await db.Equipment.create({
+      name,
+      details,
+      price: parseAmount(data.price, '设备单价'),
+      ...(status !== undefined ? { status } : {})
+    });
     logger.info(`Equipment created: ${name}`);
     return equipment;
   } catch (err) {
@@ -86,7 +95,13 @@ const updateEquipment = async (id, data) => {
     if (!equipment) {
       throw new Error('设备不存在');
     }
-    await equipment.update(data);
+    const updateData = { ...data };
+    delete updateData.id;
+    if ('price' in updateData) {
+      // 修改单价只影响之后的新订单，已有订单保留下单时的价格快照
+      updateData.price = parseAmount(updateData.price, '设备单价');
+    }
+    await equipment.update(updateData);
     logger.info(`Equipment updated: id=${id}`);
   } catch (err) {
     logger.error(`Update equipment failed: ${err.message}`);
@@ -128,7 +143,7 @@ const getEquipmentOptions = async () => {
   try {
     const equipment = await db.Equipment.findAll({
       where: { status: 1 }, // 仅返回启用的设备
-      attributes: ['id', 'name'],
+      attributes: ['id', 'name', 'price'],
       order: [['name', 'ASC']]
     });
     return equipment;
@@ -138,6 +153,143 @@ const getEquipmentOptions = async () => {
   }
 };
 
+/** 日期参数格式（用于拼接 JSON_SEARCH，必须严格校验防止 SQL 注入） */
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+
+/**
+ * 规范化时间段：非空数组 + 严格格式校验 + 去重（与 H5 端同一校验）
+ * @param {Array} timeSlots
+ * @returns {Array<String>}
+ */
+const normalizeTimeSlots = (timeSlots) => parseEquipmentTimeSlots(timeSlots);
+
+/**
+ * 规范化调价说明：去除首尾空白，空白视为未填写
+ * @param {*} remark
+ * @returns {String|null}
+ */
+const normalizePriceRemark = (remark) => {
+  if (isBlank(remark)) return null;
+  const text = String(remark).trim();
+  return text ? text.slice(0, 200) : null;
+};
+
+/** 管理端编辑订单允许修改的字段（价格字段由服务端计算，状态/订单号等走专门接口） */
+const UPDATABLE_FIELDS = ['equipment_id', 'user_id', 'time_slots', 'remark'];
+
+/**
+ * 判断两组时间段是否相同（忽略顺序）
+ * @param {Array} a
+ * @param {Array} b
+ * @returns {Boolean}
+ */
+const isSameSlots = (a = [], b = []) => {
+  if (a.length !== b.length) return false;
+  const setB = new Set(b);
+  return a.every(slot => setB.has(slot));
+};
+
+/**
+ * 设备预约报价（管理端新增/编辑订单时实时预估价格）
+ * @param {Object} data - { equipment_id, user_id, time_slots }
+ * @returns {Promise<Object>} 价格明细
+ */
+const quoteReservation = async (data) => {
+  const { equipment_id, user_id, time_slots } = data;
+  if (!equipment_id) {
+    throw new Error('请选择设备');
+  }
+  const slots = parseEquipmentTimeSlots(time_slots, { allowEmpty: true });
+  return pricingService.quoteEquipment({
+    equipmentId: equipment_id,
+    userId: user_id || null,
+    timeSlots: slots
+  });
+};
+
+/**
+ * 构建设备预约订单查询条件（列表、导出、金额合计共用）
+ * @param {Object} params - 查询参数
+ * @returns {{ where: Object, include: Array }}
+ */
+const buildReservationQuery = (params = {}) => {
+  const {
+    equipment_id,
+    equipment_name,
+    user_id,
+    user_name,
+    user_phone,
+    status,
+    reservation_date,
+    start_date,
+    end_date,
+    order_sn,
+  } = params;
+
+  const where = {};
+  if (equipment_id) where.equipment_id = equipment_id;
+  if (user_id) where.user_id = user_id;
+  if (status !== undefined && status !== '') where.status = status;
+  if (order_sn) where.order_sn = order_sn;
+
+  // 日期筛选：使用 JSON 查询匹配包含指定日期的订单
+  const jsonDateCondition = (date) => {
+    if (!DATE_REGEX.test(date)) {
+      throw new Error('日期格式不正确，请使用 YYYY-MM-DD 格式');
+    }
+    return `JSON_SEARCH(time_slots, 'one', '${date}%', NULL, '$[*]') IS NOT NULL`;
+  };
+  if (reservation_date) {
+    // 精确匹配包含某个日期的订单
+    where[Op.and] = db.sequelize.literal(jsonDateCondition(reservation_date));
+  } else if (start_date || end_date) {
+    // 日期范围查询：查询 time_slots 中任意时间段的日期在范围内的订单
+    const conditions = [];
+    if (start_date) conditions.push(jsonDateCondition(start_date));
+    if (end_date) conditions.push(jsonDateCondition(end_date));
+    where[Op.and] = db.sequelize.literal(`(${conditions.join(' OR ')})`);
+  }
+
+  // 构建关联查询的 where 条件
+  const equipmentWhere = {};
+  if (equipment_name) {
+    equipmentWhere.name = { [Op.like]: `%${equipment_name}%` };
+  }
+
+  const userWhere = {};
+  if (user_name) {
+    userWhere.name = { [Op.like]: `%${user_name}%` };
+  }
+  if (user_phone) {
+    userWhere.phone = { [Op.like]: `%${user_phone}%` };
+  }
+
+  const hasEquipmentWhere = Object.keys(equipmentWhere).length > 0;
+  const hasUserWhere = Object.keys(userWhere).length > 0;
+
+  const include = [
+    {
+      model: db.Equipment,
+      as: 'equipment',
+      attributes: ['id', 'name'],
+      where: hasEquipmentWhere ? equipmentWhere : undefined,
+      required: hasEquipmentWhere
+    },
+    {
+      model: db.User,
+      as: 'user',
+      attributes: ['id', 'name', 'phone'],
+      where: hasUserWhere ? userWhere : undefined,
+      required: hasUserWhere
+    },
+    { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
+    { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
+  ];
+
+  return { where, include };
+};
+
 /**
  * 获取设备预约订单列表
  * @param {Object} params - 查询参数
@@ -145,82 +297,14 @@ const getEquipmentOptions = async () => {
  */
 const getReservationList = async (params) => {
   try {
-    const { 
-      page = 1, 
-      pageSize = 10, 
-      equipment_id, 
-      equipment_name,
-      user_id, 
-      user_name,
-      user_phone,
-      status,
-      reservation_date,
-      start_date, 
-      end_date,
-      order_sn,
-    } = params;
-    
-    const where = {};
-    if (equipment_id) where.equipment_id = equipment_id;
-    if (user_id) where.user_id = user_id;
-    if (status !== undefined) where.status = status;
-    if (order_sn) where.order_sn = order_sn;
-    // 日期筛选：使用 JSON 查询匹配包含指定日期的订单
-    if (reservation_date) {
-      // 精确匹配包含某个日期的订单
-      where[Op.and] = db.sequelize.literal(
-        `JSON_SEARCH(time_slots, 'one', '${reservation_date}%', NULL, '$[*]') IS NOT NULL`
-      );
-    } else if (start_date || end_date) {
-      // 日期范围查询：查询 time_slots 中任意时间段的日期在范围内的订单
-      const conditions = [];
-      if (start_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${start_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (end_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${end_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (conditions.length > 0) {
-        where[Op.and] = db.sequelize.literal(conditions.join(' OR '));
-      }
-    }
-
-    // 构建关联查询的 where 条件
-    const equipmentWhere = {};
-    if (equipment_name) {
-      equipmentWhere.name = { [Op.like]: `%${equipment_name}%` };
-    }
-
-    const userWhere = {};
-    if (user_name) {
-      userWhere.name = { [Op.like]: `%${user_name}%` };
-    }
-    if (user_phone) {
-      userWhere.phone = { [Op.like]: `%${user_phone}%` };
-    }
+    const { page = 1, pageSize = 10 } = params;
+    const { where, include } = buildReservationQuery(params);
 
     const offset = (page - 1) * pageSize;
 
     const { count, rows } = await db.EquipmentReservation.findAndCountAll({
       where,
-      include: [
-        {
-          model: db.Equipment,
-          as: 'equipment',
-          attributes: ['id', 'name'],
-          where: Object.keys(equipmentWhere).length > 0 ? equipmentWhere : undefined,
-          required: Object.keys(equipmentWhere).length > 0
-        },
-        {
-          model: db.User,
-          as: 'user',
-          attributes: ['id', 'name', 'phone'],
-          where: Object.keys(userWhere).length > 0 ? userWhere : undefined,
-          required: Object.keys(userWhere).length > 0
-        },
-        { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
-      ],
+      include,
       offset,
       limit: parseInt(pageSize),
       // 状态优先（待审核=0、进行中=1 排前）；活跃订单按预约最早时间升序（临近优先）；非活跃订单不参与日期排序，回退到创建时间降序
@@ -252,6 +336,24 @@ const getReservationList = async (params) => {
     };
   } catch (err) {
     logger.error(`Get equipment reservation list failed: ${err.message}`);
+    throw err;
+  }
+};
+
+/**
+ * 获取订单价格日志（调价审计，按时间倒序）
+ * @param {Number} id - 订单ID
+ * @returns {Promise<Array>}
+ */
+const getReservationPriceLogs = async (id) => {
+  try {
+    const exists = await db.EquipmentReservation.count({ where: { id } });
+    if (!exists) {
+      throw new Error('订单不存在');
+    }
+    return await priceLogService.getOrderLogs(priceLogService.ORDER_TYPE.EQUIPMENT, id);
+  } catch (err) {
+    logger.error(`Get equipment reservation price logs failed: ${err.message}`);
     throw err;
   }
 };
@@ -291,9 +393,20 @@ const getReservationDetail = async (id) => {
  */
 const createReservation = async (data, adminId = null) => {
   const transaction = await db.sequelize.transaction();
-  
+
   try {
-    const { equipment_id, time_slots } = data;
+    const { equipment_id, user_id, remark } = data;
+    const time_slots = normalizeTimeSlots(data.time_slots);
+    const manualAmount = parseAmount(data.manual_amount, '调整金额');
+    // 调价说明只在有调整金额时有意义；空白视为未填写
+    const priceRemark = manualAmount === null ? null : normalizePriceRemark(data.price_remark);
+
+    if (!user_id) {
+      throw new Error('请选择用户');
+    }
+    if (manualAmount !== null && !priceRemark) {
+      throw new Error('填写调整金额时必须填写调价说明');
+    }
 
     // 检查设备是否存在，并加锁防止并发问题
     const equipment = await db.Equipment.findByPk(equipment_id, { 
@@ -323,16 +436,42 @@ const createReservation = async (data, adminId = null) => {
     const { ORDER_SOURCE } = require('../../utils/constants');
     const orderSn = await generateOrderSn(ORDER_PREFIX.EQUIPMENT, transaction);
 
-    // 创建订单（待审核状态）
-    data.order_sn = orderSn;
-    data.status = 0;
-    data.source = adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER;
-    data.created_by_admin_id = adminId || null;
-    
-    const reservation = await db.EquipmentReservation.create(data, { transaction });
-    
+    // 计算价格快照（按设备当前单价、用户当前折扣）
+    const quote = await pricingService.quoteEquipment({
+      equipmentId: equipment_id,
+      userId: user_id,
+      timeSlots: time_slots,
+      transaction
+    });
+
+    // 创建订单（待审核状态），仅写入白名单字段
+    const source = adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER;
+    const reservation = await db.EquipmentReservation.create({
+      equipment_id,
+      user_id,
+      time_slots,
+      remark,
+      ...pricingService.buildPriceSnapshot(quote, manualAmount),
+      price_remark: priceRemark,
+      order_sn: orderSn,
+      status: 0,
+      source,
+      created_by_admin_id: adminId || null
+    }, { transaction });
+
+    // 价格日志：记录下单定价（含下单时即填写的调整金额）
+    await priceLogService.recordCreate({
+      orderType: priceLogService.ORDER_TYPE.EQUIPMENT,
+      order: reservation,
+      slotCount: time_slots.length,
+      reason: reservation.price_remark,
+      operatorType: adminId ? priceLogService.OPERATOR_TYPE.ADMIN : priceLogService.OPERATOR_TYPE.USER,
+      operatorId: adminId || user_id,
+      transaction
+    });
+
     await transaction.commit();
-    logger.info(`Equipment reservation created: id=${reservation.id}, sn=${orderSn}, source=${data.source}`);
+    logger.info(`Equipment reservation created: id=${reservation.id}, sn=${orderSn}, source=${source}, amount=${reservation.amount}`);
     
     return reservation;
   } catch (err) {
@@ -346,20 +485,53 @@ const createReservation = async (data, adminId = null) => {
  * 更新设备预约订单（仅限待审核状态）
  * @param {Number} id - 订单ID
  * @param {Object} data - 更新数据
+ * @param {Number} adminId - 操作管理员ID（用于价格日志）
  * @returns {Promise<void>}
  */
-const updateReservation = async (id, data) => {
+const updateReservation = async (id, data, adminId = null) => {
   const transaction = await db.sequelize.transaction();
-  
+
   try {
-    const reservation = await db.EquipmentReservation.findByPk(id, { transaction });
+    // 加行锁，保证价格日志中的“变更前”数据准确（防止并发编辑）
+    const reservation = await db.EquipmentReservation.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
     if (!reservation) {
       throw new Error('订单不存在');
     }
+    const beforePrice = priceLogService.pickSnapshot(reservation, (reservation.time_slots || []).length);
 
     // if (reservation.status !== 0) {
     //   throw new Error('只有待审核的订单才能修改');
     // }
+
+    // 仅接受白名单字段：价格字段由服务端计算，状态/订单号/审核信息等走专门接口
+    const input = data || {};
+    data = {};
+    UPDATABLE_FIELDS.forEach(field => {
+      if (field in input) data[field] = input[field];
+    });
+    const recalculatePrice = input.recalculate_price === true || input.recalculate_price === 'true';
+    const manualAmount = 'manual_amount' in input
+      ? parseAmount(input.manual_amount, '调整金额')
+      : reservation.manual_amount;
+
+    // 调价说明：无调整金额时清空；有调整金额时必填（空白视为未填写）
+    // 保证订单上的说明与日志中的原因始终一致，不能单独把说明改掉或清空而不留痕
+    const beforeRemark = reservation.price_remark;
+    let priceRemark = null;
+    if (manualAmount !== null) {
+      priceRemark = normalizePriceRemark('price_remark' in input ? input.price_remark : beforeRemark);
+      if (!priceRemark) {
+        throw new Error('有调整金额时必须填写调价说明');
+      }
+    }
+    data.price_remark = priceRemark;
+
+    if (data.time_slots !== undefined) {
+      data.time_slots = normalizeTimeSlots(data.time_slots);
+    }
 
     // 如果修改了设备或时间段，需要重新检查可用性
     if (data.equipment_id || data.time_slots) {
@@ -389,10 +561,48 @@ const updateReservation = async (id, data) => {
       }
     }
 
+    // 价格处理：
+    // - 设备 / 时间段 / 用户发生变化，或明确要求重算时，按设备当前单价、用户当前折扣重新计算
+    // - 否则保留原价格快照（修改设备单价、用户折扣不影响已有订单）
+    const equipmentId = data.equipment_id || reservation.equipment_id;
+    const userId = data.user_id || reservation.user_id;
+    const timeSlots = data.time_slots || reservation.time_slots;
+    const priceFactorsChanged =
+      Number(equipmentId) !== Number(reservation.equipment_id) ||
+      Number(userId) !== Number(reservation.user_id) ||
+      !isSameSlots(timeSlots, reservation.time_slots);
+
+    let quote;
+    if (recalculatePrice || priceFactorsChanged) {
+      quote = await pricingService.quoteEquipment({ equipmentId, userId, timeSlots, transaction });
+    } else {
+      quote = {
+        unit_price: reservation.unit_price,
+        original_amount: reservation.original_amount,
+        discount_rate: reservation.discount_rate,
+        calculated_amount: reservation.calculated_amount
+      };
+    }
+    Object.assign(data, pricingService.buildPriceSnapshot(quote, manualAmount));
+
     await reservation.update(data, { transaction });
+
+    // 价格日志：价格字段或调价说明有变化时记录（与订单更新同一事务）
+    const priceLog = await priceLogService.recordChange({
+      orderType: priceLogService.ORDER_TYPE.EQUIPMENT,
+      order: reservation,
+      before: beforePrice,
+      beforeReason: beforeRemark,
+      slotCount: (reservation.time_slots || []).length,
+      reason: reservation.price_remark,
+      operatorType: priceLogService.OPERATOR_TYPE.ADMIN,
+      operatorId: adminId,
+      transaction
+    });
+
     await transaction.commit();
-    
-    logger.info(`Equipment reservation updated: id=${id}`);
+
+    logger.info(`Equipment reservation updated: id=${id}, amount=${reservation.amount}, recalculated=${recalculatePrice || priceFactorsChanged}, priceLog=${priceLog ? priceLog.action : 'none'}, by=${adminId}`);
   } catch (err) {
     await transaction.rollback();
     logger.error(`Update equipment reservation failed: ${err.message}`);
@@ -834,74 +1044,11 @@ const getAvailableSlots = async (equipmentId, date) => {
  */
 const exportReservationList = async (params) => {
   try {
-    const {
-      equipment_id,
-      equipment_name,
-      user_id,
-      user_name,
-      user_phone,
-      status,
-      reservation_date,
-      start_date,
-      end_date,
-      order_sn,
-    } = params;
-
-    const where = {};
-    if (equipment_id) where.equipment_id = equipment_id;
-    if (user_id) where.user_id = user_id;
-    if (status !== undefined) where.status = status;
-    if (order_sn) where.order_sn = order_sn;
-    if (reservation_date) {
-      where[Op.and] = db.sequelize.literal(
-        `JSON_SEARCH(time_slots, 'one', '${reservation_date}%', NULL, '$[*]') IS NOT NULL`
-      );
-    } else if (start_date || end_date) {
-      const conditions = [];
-      if (start_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${start_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (end_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${end_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (conditions.length > 0) {
-        where[Op.and] = db.sequelize.literal(conditions.join(' OR '));
-      }
-    }
-
-    const equipmentWhere = {};
-    if (equipment_name) {
-      equipmentWhere.name = { [Op.like]: `%${equipment_name}%` };
-    }
-
-    const userWhere = {};
-    if (user_name) {
-      userWhere.name = { [Op.like]: `%${user_name}%` };
-    }
-    if (user_phone) {
-      userWhere.phone = { [Op.like]: `%${user_phone}%` };
-    }
+    const { where, include } = buildReservationQuery(params);
 
     const rows = await db.EquipmentReservation.findAll({
       where,
-      include: [
-        {
-          model: db.Equipment,
-          as: 'equipment',
-          attributes: ['id', 'name'],
-          where: Object.keys(equipmentWhere).length > 0 ? equipmentWhere : undefined,
-          required: Object.keys(equipmentWhere).length > 0
-        },
-        {
-          model: db.User,
-          as: 'user',
-          attributes: ['id', 'name', 'phone'],
-          where: Object.keys(userWhere).length > 0 ? userWhere : undefined,
-          required: Object.keys(userWhere).length > 0
-        },
-        { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
-      ],
+      include,
       order: [['created_at', 'DESC']],
     });
 
@@ -927,7 +1074,9 @@ module.exports = {
   updateEquipment,
   deleteEquipment,
   getReservationList,
+  getReservationPriceLogs,
   getReservationDetail,
+  quoteReservation,
   createReservation,
   updateReservation,
   auditReservation,

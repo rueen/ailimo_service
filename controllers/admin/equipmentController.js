@@ -37,13 +37,13 @@ const getEquipmentDetail = async (req, res, next) => {
  */
 const createEquipment = async (req, res, next) => {
   try {
-    const { name, details } = req.body;
+    const { name, details, price, status } = req.body;
 
     if (!name) {
       return response.badRequest(res, '设备名称不能为空');
     }
 
-    const equipment = await equipmentService.createEquipment({ name, details });
+    const equipment = await equipmentService.createEquipment({ name, details, price, status });
     return response.success(res, equipment, '创建成功');
   } catch (err) {
     next(err);
@@ -105,6 +105,31 @@ const getReservationList = async (req, res, next) => {
   }
 };
 
+
+/**
+ * 获取订单价格日志（调价审计）
+ */
+const getReservationPriceLogs = async (req, res, next) => {
+  try {
+    const logs = await equipmentService.getReservationPriceLogs(req.params.id);
+    return response.success(res, logs);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 订单报价（新增/编辑订单时实时预估价格）
+ */
+const quoteReservation = async (req, res, next) => {
+  try {
+    const quote = await equipmentService.quoteReservation(req.body);
+    return response.success(res, quote);
+  } catch (err) {
+    next(err);
+  }
+};
+
 /**
  * 获取订单详情
  */
@@ -136,7 +161,7 @@ const createReservation = async (req, res, next) => {
 const updateReservation = async (req, res, next) => {
   try {
     const { id } = req.params;
-    await equipmentService.updateReservation(id, req.body);
+    await equipmentService.updateReservation(id, req.body, req.userId);
     return response.success(res, null, '更新成功');
   } catch (err) {
     next(err);
@@ -326,7 +351,9 @@ module.exports = {
   updateEquipment,
   deleteEquipment,
   getReservationList,
+  getReservationPriceLogs,
   getReservationDetail,
+  quoteReservation,
   createReservation,
   updateReservation,
   auditReservation,

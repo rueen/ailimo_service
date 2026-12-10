@@ -19,6 +19,18 @@ const createEquipmentReservation = async (req, res, next) => {
 };
 
 /**
+ * 设备预约报价（下单前预估价格）
+ */
+const quoteEquipmentReservation = async (req, res, next) => {
+  try {
+    const quote = await orderService.quoteEquipmentReservation(req.userId, req.body);
+    return response.success(res, quote);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
  * 提交笼位预约订单
  */
 const createCageReservation = async (req, res, next) => {
@@ -492,6 +504,7 @@ const getAdvanceDaysConfigs = async (req, res, next) => {
 module.exports = {
   // 订单提交
   createEquipmentReservation,
+  quoteEquipmentReservation,
   createCageReservation,
   createExperimentOperation,
   createAnimalOrder,

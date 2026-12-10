@@ -5,6 +5,25 @@ const db = require('../../models');
 const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const { validator } = require('../../utils');
+const { parseDiscount } = require('../../utils/money');
+
+/** 用户折扣字段（%），按业务分别设置 */
+const DISCOUNT_FIELDS = {
+  equipment_discount: '设备预约折扣'
+};
+
+/**
+ * 校验并规范化用户折扣字段（空值视为无折扣 100）
+ * @param {Object} userData - 用户数据（会被原地修改）
+ */
+const normalizeDiscountFields = (userData) => {
+  Object.entries(DISCOUNT_FIELDS).forEach(([field, label]) => {
+    if (field in userData) {
+      const rate = parseDiscount(userData[field], label);
+      userData[field] = rate === null ? 100 : rate;
+    }
+  });
+};
 
 /**
  * 获取用户列表
@@ -121,6 +140,8 @@ const createUser = async (userData, adminId) => {
   const transaction = await db.sequelize.transaction();
   
   try {
+    normalizeDiscountFields(userData);
+
     // 检查手机号是否已存在
     const existingUser = await db.User.findOne({ where: { phone: userData.phone } });
     if (existingUser) {
@@ -214,6 +235,9 @@ const updateUser = async (userId, userData) => {
     if (!user) {
       throw new Error('用户不存在');
     }
+
+    // 折扣只影响之后的新订单，已有订单保留下单时的折扣快照
+    normalizeDiscountFields(userData);
 
     // 如果修改手机号，检查是否重复
     if (userData.phone && userData.phone !== user.phone) {

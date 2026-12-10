@@ -6,8 +6,28 @@ const db = require('../../models');
 const { validator } = require('../../utils');
 const logger = require('../../config/logger');
 const { Op } = require('sequelize');
+const pricingService = require('../common/pricingService');
+const priceLogService = require('../common/priceLogService');
+const { parseEquipmentTimeSlots } = require('../../utils/equipmentTimeSlot');
 
 // ==================== 设备预约订单 ====================
+
+
+/**
+ * 设备预约报价（下单前预估价格，不校验时间段是否被占用）
+ * @param {Number} userId - 用户ID（用于获取用户折扣）
+ * @param {Object} data - { equipment_id, time_slots }
+ * @returns {Promise<Object>} 价格明细
+ */
+const quoteEquipmentReservation = async (userId, data) => {
+  const { equipment_id, time_slots } = data;
+  if (!equipment_id) {
+    throw new Error('请选择设备');
+  }
+  // 未选择时间段时也返回单价信息，方便前端展示
+  const slots = parseEquipmentTimeSlots(time_slots, { allowEmpty: true });
+  return pricingService.quoteEquipment({ equipmentId: equipment_id, userId, timeSlots: slots });
+};
 
 /**
  * 创建设备预约订单
@@ -19,7 +39,7 @@ const createEquipmentReservation = async (userId, data) => {
   const transaction = await db.sequelize.transaction();
   
   try {
-    const { equipment_id, time_slots } = data;
+    const { equipment_id, time_slots, remark } = data;
 
     // 1. 验证当前用户是否已登录且审核已通过
     const user = await db.User.findByPk(userId);
@@ -42,11 +62,8 @@ const createEquipmentReservation = async (userId, data) => {
       throw new Error('设备不可用');
     }
 
-    // 3. 验证时间段格式和有效性（新格式：包含日期）
-    const timeSlotArray = typeof time_slots === 'string' ? JSON.parse(time_slots) : time_slots;
-    if (!Array.isArray(timeSlotArray) || timeSlotArray.length === 0) {
-      throw new Error('时间段格式错误或为空');
-    }
+    // 3. 验证时间段格式和有效性（新格式：包含日期），并去重
+    const timeSlotArray = parseEquipmentTimeSlots(time_slots);
 
     // 4. 提取并验证所有日期
     const today = new Date();
@@ -60,13 +77,7 @@ const createEquipmentReservation = async (userId, data) => {
     maxDate.setDate(maxDate.getDate() + advanceDays);
 
     for (const slot of timeSlotArray) {
-      // 验证格式：必须是 "YYYY-MM-DD HH:MM-HH:MM"
-      const match = slot.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}-\d{2}:\d{2})$/);
-      if (!match) {
-        throw new Error(`时间段格式错误：${slot}，正确格式为 "YYYY-MM-DD HH:MM-HH:MM"`);
-      }
-
-      const dateStr = match[1];
+      const dateStr = slot.substring(0, 10);
       const reservationDate = new Date(dateStr);
       
       // 验证日期不能是过去
@@ -97,14 +108,35 @@ const createEquipmentReservation = async (userId, data) => {
     const { ORDER_SOURCE } = require('../../utils/constants');
     const orderSn = await generateOrderSn(ORDER_PREFIX.EQUIPMENT, transaction);
 
+    // 计算价格快照（以服务端计算为准，忽略客户端传入的任何金额字段）
+    const quote = pricingService.calcEquipmentPrice({
+      unitPrice: equipment.price,
+      slotCount: timeSlotArray.length,
+      discountRate: user.equipment_discount
+    });
+
+    // 仅允许写入白名单字段
     const reservation = await db.EquipmentReservation.create({
-      ...data,
+      equipment_id,
+      time_slots: timeSlotArray,
+      remark,
+      ...pricingService.buildPriceSnapshot(quote),
       user_id: userId,
       order_sn: orderSn,
       status: 0, // 待审核
       source: ORDER_SOURCE.USER,
       created_by_admin_id: null
     }, { transaction });
+
+    // 价格日志：记录下单定价
+    await priceLogService.recordCreate({
+      orderType: priceLogService.ORDER_TYPE.EQUIPMENT,
+      order: reservation,
+      slotCount: timeSlotArray.length,
+      operatorType: priceLogService.OPERATOR_TYPE.USER,
+      operatorId: userId,
+      transaction
+    });
 
     await transaction.commit();
     logger.info(`Equipment reservation created by user: userId=${userId}, reservationId=${reservation.id}, sn=${orderSn}`);
@@ -522,6 +554,12 @@ const getMyOrders = async (userId, params) => {
 const getOrdersByType = async (userId, type, filters = {}, paginate = true) => {
   const { page = 1, page_size = 10, status, start_date, end_date } = filters;
 
+  // 日期参数会拼接进 JSON_SEARCH 语句，必须严格校验格式防止 SQL 注入
+  const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+  if ((start_date && !dateRegex.test(start_date)) || (end_date && !dateRegex.test(end_date))) {
+    throw new Error('日期格式不正确，请使用 YYYY-MM-DD 格式');
+  }
+
   let model, include, typeConfig;
   const typeMap = {
     equipment: '设备预约',
@@ -706,6 +744,8 @@ const formatOrderForList = (order, type, typeConfig) => {
     date,
     status: orderData.status,
     status_text: statusTextMap[orderData.status] || '未知',
+    // 订单金额：未接入计价的业务或历史订单为 null
+    amount: orderData.amount ?? null,
     created_at: orderData.created_at
   };
 };
@@ -804,6 +844,8 @@ const getOrderDetail = async (userId, type, orderId) => {
     orderData.type = type;
     orderData.type_name = typeNameMap[type];
     orderData.status_text = statusTextMap[orderData.status] || '未知';
+    // 调价说明仅管理端可见
+    delete orderData.price_remark;
 
     return orderData;
   } catch (error) {
@@ -998,7 +1040,7 @@ const getEquipmentList = async (name) => {
     
     return await db.Equipment.findAll({
       where,
-      attributes: ['id', 'name', 'details'],
+      attributes: ['id', 'name', 'details', 'price'],
       order: [['name', 'ASC']]
     });
   } catch (error) {
@@ -1015,7 +1057,7 @@ const getEquipmentList = async (name) => {
 const getEquipmentDetail = async (id) => {
   try {
     const equipment = await db.Equipment.findByPk(id, {
-      attributes: ['id', 'name', 'details']
+      attributes: ['id', 'name', 'details', 'price']
     });
     
     if (!equipment) {
@@ -1537,6 +1579,7 @@ const getResearchGroupList = async (department_id) => {
 module.exports = {
   // 订单提交
   createEquipmentReservation,
+  quoteEquipmentReservation,
   createCageReservation,
   createExperimentOperation,
   createAnimalOrder,

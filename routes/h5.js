@@ -37,6 +37,7 @@ router.post('/upload/image', h5Auth, uploadSingle('file'), async (req, res, next
 });
 
 // ==================== 订单提交 ====================
+router.post('/equipment-orders/quote', h5Auth, orderController.quoteEquipmentReservation);
 router.post('/equipment-orders', h5Auth, orderController.createEquipmentReservation);
 router.post('/cage-orders', h5Auth, orderController.createCageReservation);
 router.post('/experiment-orders', h5Auth, orderController.createExperimentOperation);

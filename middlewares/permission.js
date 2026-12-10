@@ -7,10 +7,11 @@ const db = require('../models');
 
 /**
  * 权限验证中间件
- * @param {String} permissionCode - 权限代码
+ * @param {String|String[]} permissionCode - 权限代码；传数组时满足任意一个即可
  * @returns {Function} Express中间件
  */
 const permission = (permissionCode) => {
+  const codes = Array.isArray(permissionCode) ? permissionCode : [permissionCode];
   return async (req, res, next) => {
     try {
       const adminId = req.userId;
@@ -55,11 +56,11 @@ const permission = (permissionCode) => {
       }
       
       const hasPermission = admin.role.permissions.some(
-        p => p.code === permissionCode
+        p => codes.includes(p.code)
       );
-      
+
       if (!hasPermission) {
-        logger.warn(`Permission denied: ${admin.username} attempted to access ${permissionCode}`);
+        logger.warn(`Permission denied: ${admin.username} attempted to access ${codes.join(' | ')}`);
         return response.forbidden(res, '无权限访问');
       }
       

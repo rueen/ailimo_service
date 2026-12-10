@@ -20,6 +20,12 @@ module.exports = (sequelize) => {
       type: DataTypes.JSON,
       comment: '设备详情（JSON格式）'
     },
+    price: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      defaultValue: null,
+      comment: '单价（元/时间段），NULL 表示未定价（询价）'
+    },
     status: {
       type: DataTypes.TINYINT,
       defaultValue: 1,

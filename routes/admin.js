@@ -86,8 +86,11 @@ router.delete('/equipment/:id', adminAuth, permission('equipment:delete'), equip
 
 // 设备预约订单
 router.get('/equipment-reservations/export', adminAuth, permission('equipment_reservation:list'), equipmentController.exportReservationList);
+// 报价会暴露用户折扣，仅允许有新增或编辑订单权限的管理员调用
+router.post('/equipment-reservations/quote', adminAuth, permission(['equipment_reservation:create', 'equipment_reservation:update']), equipmentController.quoteReservation);
 router.get('/equipment-reservations', adminAuth, permission('equipment_reservation:list'), equipmentController.getReservationList);
 router.get('/equipment-reservations/:id', adminAuth, permission('equipment_reservation:detail'), equipmentController.getReservationDetail);
+router.get('/equipment-reservations/:id/price-logs', adminAuth, permission('equipment_reservation:detail'), equipmentController.getReservationPriceLogs);
 router.post('/equipment-reservations', adminAuth, permission('equipment_reservation:create'), equipmentController.createReservation);
 router.put('/equipment-reservations/:id', adminAuth, permission('equipment_reservation:update'), equipmentController.updateReservation);
 router.post('/equipment-reservations/batch-audit', adminAuth, permission('equipment_reservation:audit'), equipmentController.batchAuditReservations);
