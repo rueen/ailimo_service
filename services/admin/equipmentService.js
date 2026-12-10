@@ -8,6 +8,7 @@ const pricingService = require('../common/pricingService');
 const priceLogService = require('../common/priceLogService');
 const { parseEquipmentTimeSlots } = require('../../utils/equipmentTimeSlot');
 const { parseAmount, isBlank } = require('../../utils/money');
+const { timeSlotOnDateSql, timeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
 
 /**
  * 获取设备列表
@@ -153,10 +154,6 @@ const getEquipmentOptions = async () => {
   }
 };
 
-/** 日期参数格式（用于拼接 JSON_SEARCH，必须严格校验防止 SQL 注入） */
-const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-
-
 /**
  * 规范化时间段：非空数组 + 严格格式校验 + 去重（与 H5 端同一校验）
  * @param {Array} timeSlots
@@ -233,22 +230,16 @@ const buildReservationQuery = (params = {}) => {
   if (status !== undefined && status !== '') where.status = status;
   if (order_sn) where.order_sn = order_sn;
 
-  // 日期筛选：使用 JSON 查询匹配包含指定日期的订单
-  const jsonDateCondition = (date) => {
-    if (!DATE_REGEX.test(date)) {
-      throw new Error('日期格式不正确，请使用 YYYY-MM-DD 格式');
-    }
-    return `JSON_SEARCH(time_slots, 'one', '${date}%', NULL, '$[*]') IS NOT NULL`;
-  };
+  // 日期筛选：某一天精确匹配；范围则匹配任一时间段日期落在闭区间内的订单
   if (reservation_date) {
-    // 精确匹配包含某个日期的订单
-    where[Op.and] = db.sequelize.literal(jsonDateCondition(reservation_date));
+    where[Op.and] = db.sequelize.literal(timeSlotOnDateSql(reservation_date));
   } else if (start_date || end_date) {
-    // 日期范围查询：查询 time_slots 中任意时间段的日期在范围内的订单
-    const conditions = [];
-    if (start_date) conditions.push(jsonDateCondition(start_date));
-    if (end_date) conditions.push(jsonDateCondition(end_date));
-    where[Op.and] = db.sequelize.literal(`(${conditions.join(' OR ')})`);
+    where[Op.and] = db.sequelize.literal(timeSlotDateRangeSql({
+      table: 'equipment_reservations',
+      alias: 'EquipmentReservation',
+      startDate: start_date,
+      endDate: end_date
+    }));
   }
 
   // 构建关联查询的 where 条件

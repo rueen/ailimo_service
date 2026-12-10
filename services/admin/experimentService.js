@@ -4,6 +4,7 @@
 const db = require('../../models');
 const logger = require('../../config/logger');
 const { Op } = require('sequelize');
+const { timeSlotOnDateSql, timeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
 
 // ==================== 实验操作订单管理 ====================
 
@@ -37,24 +38,15 @@ const getOperationList = async (params) => {
     if (animal_type_id) where.animal_type_id = animal_type_id;
     if (handler_id) where.handler_id = handler_id;
     if (order_sn) where.order_sn = order_sn;
-    // 日期筛选：使用 JSON 查询匹配包含指定日期的订单
     if (reservation_date) {
-      // 精确匹配包含某个日期的订单
-      where[Op.and] = db.sequelize.literal(
-        `JSON_SEARCH(time_slots, 'one', '${reservation_date}%', NULL, '$[*]') IS NOT NULL`
-      );
+      where[Op.and] = db.sequelize.literal(timeSlotOnDateSql(reservation_date));
     } else if (start_date || end_date) {
-      // 日期范围查询：查询 time_slots 中任意时间段的日期在范围内的订单
-      const conditions = [];
-      if (start_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${start_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (end_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${end_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (conditions.length > 0) {
-        where[Op.and] = db.sequelize.literal(conditions.join(' OR '));
-      }
+      where[Op.and] = db.sequelize.literal(timeSlotDateRangeSql({
+        table: 'experiment_operations',
+        alias: 'ExperimentOperation',
+        startDate: start_date,
+        endDate: end_date
+      }));
     }
 
     // 构建用户搜索条件
@@ -758,20 +750,14 @@ const exportOperationList = async (params) => {
     if (handler_id) where.handler_id = handler_id;
     if (order_sn) where.order_sn = order_sn;
     if (reservation_date) {
-      where[Op.and] = db.sequelize.literal(
-        `JSON_SEARCH(time_slots, 'one', '${reservation_date}%', NULL, '$[*]') IS NOT NULL`
-      );
+      where[Op.and] = db.sequelize.literal(timeSlotOnDateSql(reservation_date));
     } else if (start_date || end_date) {
-      const conditions = [];
-      if (start_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${start_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (end_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${end_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (conditions.length > 0) {
-        where[Op.and] = db.sequelize.literal(conditions.join(' OR '));
-      }
+      where[Op.and] = db.sequelize.literal(timeSlotDateRangeSql({
+        table: 'experiment_operations',
+        alias: 'ExperimentOperation',
+        startDate: start_date,
+        endDate: end_date
+      }));
     }
 
     const userWhere = {};

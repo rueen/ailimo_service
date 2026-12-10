@@ -8,6 +8,7 @@ const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const pricingService = require('../common/pricingService');
 const priceLogService = require('../common/priceLogService');
+const { timeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
 const { parseEquipmentTimeSlots } = require('../../utils/equipmentTimeSlot');
 
 // ==================== 设备预约订单 ====================
@@ -628,17 +629,15 @@ const getOrdersByType = async (userId, type, filters = {}, paginate = true) => {
       if (start_date) where[typeConfig.dateField][Op.gte] = start_date;
       if (end_date) where[typeConfig.dateField][Op.lte] = end_date;
     } else {
-      // 设备预约、实验代操作：使用 JSON 查询 time_slots
-      const conditions = [];
-      if (start_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${start_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (end_date) {
-        conditions.push(`JSON_SEARCH(time_slots, 'one', '${end_date}%', NULL, '$[*]') IS NOT NULL`);
-      }
-      if (conditions.length > 0) {
-        where[Op.and] = db.sequelize.literal(conditions.join(' OR '));
-      }
+      // 设备预约、实验代操作：任一时间段的日期落在闭区间内
+      const table = type === 'equipment' ? 'equipment_reservations' : 'experiment_operations';
+      const alias = type === 'equipment' ? 'EquipmentReservation' : 'ExperimentOperation';
+      where[Op.and] = db.sequelize.literal(timeSlotDateRangeSql({
+        table,
+        alias,
+        startDate: start_date,
+        endDate: end_date
+      }));
     }
   }
 
