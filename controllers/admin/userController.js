@@ -48,7 +48,7 @@ const createUser = async (req, res, next) => {
 const updateUser = async (req, res, next) => {
   try {
     const { id } = req.params;
-    await userService.updateUser(id, req.body);
+    await userService.updateUser(id, req.body, req.userId);
     return response.success(res, null, '更新成功');
   } catch (err) {
     next(err);

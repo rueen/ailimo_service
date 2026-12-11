@@ -6,10 +6,14 @@ const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const { validator } = require('../../utils');
 const { parseDiscount } = require('../../utils/money');
+const { NO_DISCOUNT } = require('../common/pricingService');
 
-/** 用户折扣字段（%），按业务分别设置 */
+/**
+ * 用户折扣字段（%），按业务分别设置
+ * key 为数据库字段名，value.business 为折扣日志中使用的业务标识
+ */
 const DISCOUNT_FIELDS = {
-  equipment_discount: '设备预约折扣'
+  equipment_discount: { label: '设备预约折扣', business: 'equipment' }
 };
 
 /**
@@ -17,12 +21,74 @@ const DISCOUNT_FIELDS = {
  * @param {Object} userData - 用户数据（会被原地修改）
  */
 const normalizeDiscountFields = (userData) => {
-  Object.entries(DISCOUNT_FIELDS).forEach(([field, label]) => {
+  Object.entries(DISCOUNT_FIELDS).forEach(([field, config]) => {
     if (field in userData) {
-      const rate = parseDiscount(userData[field], label);
+      const rate = parseDiscount(userData[field], config.label);
       userData[field] = rate === null ? 100 : rate;
     }
   });
+};
+
+/**
+ * 记录用户折扣变更（仅在实际发生变化时写入）
+ *
+ * 订单表保存的是折扣快照，只能证明"这一单按几折计费"，
+ * 无法追溯折扣本身是谁在何时调整的。这里补上这个缺口。
+ *
+ * 必须与用户数据的写入处于同一事务，否则会出现
+ * "用户已更新成功、但日志写入失败"的假失败（接口报错但数据已改）。
+ *
+ * @param {Object} beforeSnapshot - 变更前的折扣值（{ equipment_discount: 100, ... }）；新建用户时传 null
+ * @param {Number} userId - 用户ID
+ * @param {Object} userData - 已规范化的更新数据
+ * @param {Number} [adminId] - 操作管理员ID
+ * @param {Object} [transaction] - 事务（应与用户写入处于同一事务）
+ * @returns {Promise<void>}
+ */
+const recordDiscountChanges = async (beforeSnapshot, userId, userData, adminId, transaction = null) => {
+  const changes = [];
+  Object.entries(DISCOUNT_FIELDS).forEach(([field, config]) => {
+    if (!(field in userData)) return;
+
+    if (beforeSnapshot === null) {
+      // 新建用户：此前的值不存在，before_rate 记 NULL 以区分"无历史记录"。
+      // 默认无折扣（100）不记录，避免每次建用户都产生一条无意义的日志；
+      // 只有创建时直接给了特殊折扣才留痕。
+      const created = Number(userData[field]);
+      if (created !== NO_DISCOUNT) {
+        changes.push({ business: config.business, before_rate: null, after_rate: created });
+      }
+      return;
+    }
+
+    const rawBefore = beforeSnapshot[field];
+    const before = rawBefore === null || rawBefore === undefined ? null : Number(rawBefore);
+    const after = Number(userData[field]);
+    if (before !== after) {
+      changes.push({ business: config.business, before_rate: before, after_rate: after });
+    }
+  });
+
+  if (changes.length === 0) return;
+
+  // 操作人名称快照：管理员被删除后日志仍可读
+  let operatorName = null;
+  if (adminId) {
+    const admin = await db.Administrator.findByPk(adminId, {
+      attributes: ['id', 'username'],
+      transaction
+    });
+    operatorName = admin ? admin.username : null;
+  }
+
+  await db.UserDiscountLog.bulkCreate(changes.map(item => ({
+    user_id: userId,
+    business: item.business,
+    before_rate: item.before_rate,
+    after_rate: item.after_rate,
+    operator_id: adminId || null,
+    operator_name: operatorName
+  })), { transaction });
 };
 
 /**
@@ -213,6 +279,9 @@ const createUser = async (userData, adminId) => {
 
     const user = await db.User.create(createData, { transaction });
 
+    // 创建时如果直接设置了非默认折扣，同样需要留痕（before_rate 记 NULL 表示此前无记录）
+    await recordDiscountChanges(null, user.id, userData, adminId, transaction);
+
     await transaction.commit();
     logger.info(`User created by admin: userId=${user.id}, userNo=${userNo}, auditStatus=${auditStatus}, by=${adminId}`);
     return user;
@@ -227,11 +296,22 @@ const createUser = async (userData, adminId) => {
  * 更新用户信息
  * @param {Number} userId - 用户ID
  * @param {Object} userData - 更新数据
+ * @param {Number} [adminId] - 操作管理员ID（用于折扣变更留痕）
  * @returns {Promise<void>}
  */
-const updateUser = async (userId, userData) => {
+const updateUser = async (userId, userData, adminId = null) => {
+  // 用户数据与折扣日志必须同事务：否则日志写入失败时，
+  // 用户数据已提交、接口却返回失败，重试后前后值相同导致永久丢失变更记录
+  const transaction = await db.sequelize.transaction();
+
   try {
-    const user = await db.User.findByPk(userId);
+    // 加行锁：折扣日志记录的是"变更前后"的差值。
+    // 若不锁行，两个管理员同时改同一用户折扣时会都读到同一个旧值
+    // （如 85→86 和 85→87 各记一条），最终值只有 87，日志与事实不符。
+    const user = await db.User.findByPk(userId, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
     if (!user) {
       throw new Error('用户不存在');
     }
@@ -241,11 +321,12 @@ const updateUser = async (userId, userData) => {
 
     // 如果修改手机号，检查是否重复
     if (userData.phone && userData.phone !== user.phone) {
-      const existingUser = await db.User.findOne({ 
-        where: { 
+      const existingUser = await db.User.findOne({
+        where: {
           phone: userData.phone,
           id: { [Op.ne]: userId }
-        } 
+        },
+        transaction
       });
       if (existingUser) {
         throw new Error('该手机号已被其他用户使用');
@@ -254,7 +335,7 @@ const updateUser = async (userId, userData) => {
 
     // 验证组织机构
     if (userData.organization_id) {
-      const org = await db.Organization.findByPk(userData.organization_id);
+      const org = await db.Organization.findByPk(userData.organization_id, { transaction });
       if (!org) {
         throw new Error('组织机构不存在');
       }
@@ -262,7 +343,7 @@ const updateUser = async (userId, userData) => {
 
     // 验证学院是否存在且属于所选组织机构
     if (userData.department_id) {
-      const dept = await db.Department.findByPk(userData.department_id);
+      const dept = await db.Department.findByPk(userData.department_id, { transaction });
       if (!dept) {
         throw new Error('学院不存在');
       }
@@ -275,7 +356,7 @@ const updateUser = async (userId, userData) => {
 
     // 验证课题组是否存在且属于所选学院
     if (userData.research_group_id) {
-      const group = await db.ResearchGroup.findByPk(userData.research_group_id);
+      const group = await db.ResearchGroup.findByPk(userData.research_group_id, { transaction });
       if (!group) {
         throw new Error('课题组不存在');
       }
@@ -292,7 +373,7 @@ const updateUser = async (userId, userData) => {
       if (!userData.province_id || !userData.city_id || !userData.district_id) {
         throw new Error('省市区必须同时提供或同时不提供');
       }
-      
+
       // 验证地区ID的有效性和层级关系
       const regionValidation = await validator.validateRegionIds(
         userData.province_id,
@@ -304,9 +385,22 @@ const updateUser = async (userId, userData) => {
       }
     }
 
-    await user.update(userData);
+    // 折扣变更留痕：必须在 update 之前抓取变更前的值，
+    // 因为 user.update() 会直接修改实例属性
+    const discountSnapshot = {};
+    Object.keys(DISCOUNT_FIELDS).forEach(field => {
+      discountSnapshot[field] = user[field];
+    });
+
+    await user.update(userData, { transaction });
+
+    // 只记录真正发生变化的业务折扣；与用户更新同事务
+    await recordDiscountChanges(discountSnapshot, user.id, userData, adminId, transaction);
+
+    await transaction.commit();
     logger.info(`User updated: userId=${userId}`);
   } catch (err) {
+    await transaction.rollback();
     logger.error(`Update user failed: ${err.message}`);
     throw err;
   }
