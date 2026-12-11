@@ -6,6 +6,7 @@ const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const pricingService = require('../common/pricingService');
 const priceLogService = require('../common/priceLogService');
+const availabilityService = require('../common/equipmentAvailability');
 const { parseEquipmentTimeSlots } = require('../../utils/equipmentTimeSlot');
 const { parseAmount, isBlank } = require('../../utils/money');
 const { timeSlotOnDateSql, timeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
@@ -415,7 +416,9 @@ const createReservation = async (data, adminId = null) => {
     // 检查时间段可用性（新格式：包含日期的时间段）
     const isAvailable = await checkEquipmentAvailability(
       equipment_id,
-      time_slots
+      time_slots,
+      null,
+      transaction
     );
 
     if (!isAvailable) {
@@ -454,7 +457,7 @@ const createReservation = async (data, adminId = null) => {
     await priceLogService.recordCreate({
       orderType: priceLogService.ORDER_TYPE.EQUIPMENT,
       order: reservation,
-      slotCount: time_slots.length,
+      count: time_slots.length,
       reason: reservation.price_remark,
       operatorType: adminId ? priceLogService.OPERATOR_TYPE.ADMIN : priceLogService.OPERATOR_TYPE.USER,
       operatorId: adminId || user_id,
@@ -544,7 +547,8 @@ const updateReservation = async (id, data, adminId = null) => {
       const isAvailable = await checkEquipmentAvailability(
         equipmentId,
         timeSlots,
-        id // 排除当前订单
+        id, // 排除当前订单
+        transaction
       );
 
       if (!isAvailable) {
@@ -584,7 +588,7 @@ const updateReservation = async (id, data, adminId = null) => {
       order: reservation,
       before: beforePrice,
       beforeReason: beforeRemark,
-      slotCount: (reservation.time_slots || []).length,
+      count: (reservation.time_slots || []).length,
       reason: reservation.price_remark,
       operatorType: priceLogService.OPERATOR_TYPE.ADMIN,
       operatorId: adminId,
@@ -602,46 +606,23 @@ const updateReservation = async (id, data, adminId = null) => {
 };
 
 /**
- * 检查设备时间段是否可用
+ * 检查设备时间段是否可用（委托公共模块，保持管理端原有调用签名）
+ *
+ * 实际实现位于 services/common/equipmentAvailability.js，H5 端与管理端共用，
+ * 避免两端规则不一致。新增代码请直接调用公共模块并传入 transaction。
+ *
  * @param {Number} equipmentId - 设备ID
  * @param {Array} timeSlots - 时间段数组（包含日期），格式：["2026-01-22 09:00-10:00", "2026-01-22 10:00-11:00"]
- * @param {Number} excludeReservationId - 排除的订单ID（更新时使用）
+ * @param {Number} [excludeReservationId] - 排除的订单ID（更新时使用）
+ * @param {Object} [transaction] - 事务（推荐传入，与设备行锁保持一致）
  * @returns {Promise<Boolean>}
  */
-const checkEquipmentAvailability = async (equipmentId, timeSlots, excludeReservationId = null) => {
-  try {
-    // 查询该设备的所有有效订单（待审核、进行中状态）
-    const where = {
-      equipment_id: equipmentId,
-      status: { [Op.in]: [0, 1] } // 待审核或进行中
-    };
-
-    if (excludeReservationId) {
-      where.id = { [Op.ne]: excludeReservationId };
-    }
-
-    const existingReservations = await db.EquipmentReservation.findAll({
-      where,
-      attributes: ['time_slots']
-    });
-
-    // 提取所有已预约的时间段
-    const bookedSlots = [];
-    existingReservations.forEach(reservation => {
-      if (reservation.time_slots && Array.isArray(reservation.time_slots)) {
-        bookedSlots.push(...reservation.time_slots);
-      }
-    });
-
-    // 检查是否有冲突
-    const hasConflict = timeSlots.some(slot => bookedSlots.includes(slot));
-    
-    return !hasConflict;
-  } catch (err) {
-    logger.error(`Check equipment availability failed: ${err.message}`);
-    throw err;
-  }
-};
+const checkEquipmentAvailability = async (equipmentId, timeSlots, excludeReservationId = null, transaction = null) => (
+  availabilityService.checkEquipmentAvailability(equipmentId, timeSlots, {
+    excludeReservationId,
+    transaction
+  })
+);
 
 /**
  * 审核订单
@@ -656,11 +637,20 @@ const auditReservation = async (id, status, rejectReason, handlerId, adminId) =>
   const transaction = await db.sequelize.transaction();
   
   try {
-    const reservation = await db.EquipmentReservation.findByPk(id, { 
-      include: [{ model: db.User, as: 'user' }],
-      transaction 
+    // 首条语句必须是"锁定读"。
+    // MySQL 默认 REPEATABLE-READ：事务内第一次普通 SELECT 会建立一致性快照，
+    // 之后即使拿到了行锁，后续普通 SELECT 仍然读旧快照。
+    // 若这里用非锁定读，并发审核会双双读到 status=0，可用性校验也会漏检
+    // 其他事务刚提交的占用（实测已验证）。
+    //
+    // 因此：先锁订单行（当前读），再锁设备行，再做可用性校验。
+    // 注意不要在这里 include User —— 带 join 的 FOR UPDATE 会连带锁住用户行，
+    // 用户信息在后续单独查询即可。
+    const reservation = await db.EquipmentReservation.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
     });
-    
+
     if (!reservation) {
       throw new Error('订单不存在');
     }
@@ -671,10 +661,24 @@ const auditReservation = async (id, status, rejectReason, handlerId, adminId) =>
 
     // 审核通过时检查设备可用性
     if (status === 1) {
+      // 与创建/修改订单一致：锁设备行，把"可用性校验 + 审核写库"串行化。
+      const equipment = await db.Equipment.findByPk(reservation.equipment_id, {
+        transaction,
+        lock: transaction.LOCK.UPDATE
+      });
+      if (!equipment) {
+        throw new Error('设备不存在');
+      }
+
+      // 从数据库取出的 time_slots 属于历史数据，审核前重新做一次严格校验，
+      // 避免脏数据（空数组/非数组）绕过可用性检查而静默通过
+      const timeSlots = parseEquipmentTimeSlots(reservation.time_slots);
+
       const isAvailable = await checkEquipmentAvailability(
         reservation.equipment_id,
-        reservation.time_slots,
-        id
+        timeSlots,
+        id,
+        transaction
       );
 
       if (!isAvailable) {
@@ -707,12 +711,20 @@ const auditReservation = async (id, status, rejectReason, handlerId, adminId) =>
     logger.info(`Equipment reservation audited: id=${id}, status=${status}, by=${adminId}`);
     
     // 发送短信通知
-    if (reservation.user && reservation.user.phone) {
-      const { sendOrderNotification } = require('../../utils/sms');
-      const templateCode = status === 1 ? 'SMS_501095396' : 'SMS_500970389'; // 审核通过/未通过
-      await sendOrderNotification(reservation.user.phone, templateCode, {
-        order_type_name: '设备预约'
-      });
+    // 注意：上面的锁定读没有 include User（避免 FOR UPDATE 连带锁住用户行），
+    // 这里单独查询下单用户的手机号
+    try {
+      const user = await db.User.findByPk(reservation.user_id, { attributes: ['id', 'phone'] });
+      if (user && user.phone) {
+        const { sendOrderNotification } = require('../../utils/sms');
+        const templateCode = status === 1 ? 'SMS_501095396' : 'SMS_500970389'; // 审核通过/未通过
+        await sendOrderNotification(user.phone, templateCode, {
+          order_type_name: '设备预约'
+        });
+      }
+    } catch (smsErr) {
+      // 短信失败不影响审核结果（订单已提交，不能因为通知失败而回滚）
+      logger.error(`Send audit notification failed: reservationId=${id}, err=${smsErr.message}`);
     }
   } catch (err) {
     await transaction.rollback();

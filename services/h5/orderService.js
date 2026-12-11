@@ -8,6 +8,7 @@ const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const pricingService = require('../common/pricingService');
 const priceLogService = require('../common/priceLogService');
+const availabilityService = require('../common/equipmentAvailability');
 const { timeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
 const { parseEquipmentTimeSlots } = require('../../utils/equipmentTimeSlot');
 
@@ -133,7 +134,7 @@ const createEquipmentReservation = async (userId, data) => {
     await priceLogService.recordCreate({
       orderType: priceLogService.ORDER_TYPE.EQUIPMENT,
       order: reservation,
-      slotCount: timeSlotArray.length,
+      count: timeSlotArray.length,
       operatorType: priceLogService.OPERATOR_TYPE.USER,
       operatorId: userId,
       transaction
@@ -155,36 +156,19 @@ const createEquipmentReservation = async (userId, data) => {
 };
 
 /**
- * 检查设备时间段是否可用（新格式：包含日期）
+ * 检查设备时间段是否可用（委托公共模块）
+ *
+ * 实际实现位于 services/common/equipmentAvailability.js，与管理端共用同一份规则。
+ * 注意：本方法依赖调用方已在同一事务内对 equipment 行加悲观锁来保证并发安全。
+ *
  * @param {Number} equipmentId - 设备ID
  * @param {Array} timeSlots - 时间段数组，格式：["2026-01-22 09:00-10:00", ...]
- * @param {Transaction} transaction - 事务对象
+ * @param {Transaction} [transaction] - 事务对象
  * @returns {Promise<Boolean>}
  */
-const checkEquipmentAvailability = async (equipmentId, timeSlots, transaction) => {
-  // 查询该设备的所有有效订单（待审核、进行中状态）
-  const existingReservations = await db.EquipmentReservation.findAll({
-    where: {
-      equipment_id: equipmentId,
-      status: { [Op.in]: [0, 1] } // 待审核或进行中
-    },
-    attributes: ['time_slots'],
-    transaction
-  });
-
-  // 提取所有已预约的时间段
-  const bookedSlots = [];
-  existingReservations.forEach(reservation => {
-    if (reservation.time_slots && Array.isArray(reservation.time_slots)) {
-      bookedSlots.push(...reservation.time_slots);
-    }
-  });
-
-  // 检查是否有冲突
-  const hasConflict = timeSlots.some(slot => bookedSlots.includes(slot));
-  
-  return !hasConflict;
-};
+const checkEquipmentAvailability = async (equipmentId, timeSlots, transaction = null) => (
+  availabilityService.checkEquipmentAvailability(equipmentId, timeSlots, { transaction })
+);
 
 // ==================== 笼位预约订单 ====================
 

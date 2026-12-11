@@ -50,32 +50,63 @@ const money = (v) => (isBlank(v) ? '无' : `¥${Number(v).toFixed(2)}`);
 const discount = (v) => (isBlank(v) || Number(v) >= 100 ? '无折扣' : `${Number((Number(v) / 10).toFixed(2))}折`);
 
 /**
+ * 计价数量字段名
+ *
+ * 各业务的计价数量语义不同：设备预约是"时间段数"、动物订购是"数量(只)"、
+ * 实验代操作是"动物数量(只)"。统一使用中性的 count 作为快照键，
+ * 避免日志里出现 slot_count: 5 却表示"5 只鼠"这类误导性字段。
+ */
+const COUNT_FIELD = 'count';
+
+/**
  * 从订单对象中提取价格快照
  * @param {Object} order - 订单实例或普通对象
- * @param {Number} [slotCount] - 计价数量（设备预约为时间段数）
+ * @param {Number} [count] - 计价数量（设备预约=时间段数，动物订购=数量）
  * @returns {Object}
  */
-const pickSnapshot = (order, slotCount) => {
+const pickSnapshot = (order, count) => {
   const source = order && typeof order.get === 'function' ? order.get({ plain: true }) : (order || {});
   const snapshot = {};
   SNAPSHOT_FIELDS.forEach(field => {
     snapshot[field] = toNumberOrNull(source[field]);
   });
-  if (slotCount !== undefined) snapshot.slot_count = slotCount;
+  if (count !== undefined) snapshot[COUNT_FIELD] = count;
   return snapshot;
 };
 
 /**
- * 两个快照的价格字段是否一致
+ * 读取快照中的计价数量
+ *
+ * 兼容历史日志：改造前使用 slot_count 作为键名，新日志使用 count。
+ * 展示历史日志时回退读取旧键，保证不出现"数量丢失"。
+ *
+ * @param {Object} snapshot - 价格快照
+ * @returns {Number|undefined}
  */
-const isSameSnapshot = (a, b) => SNAPSHOT_FIELDS.every(field => a[field] === b[field]);
+const readCount = (snapshot) => {
+  if (!snapshot) return undefined;
+  if (snapshot[COUNT_FIELD] !== undefined) return snapshot[COUNT_FIELD];
+  return snapshot.slot_count;
+};
+
+/**
+ * 两个快照是否一致（价格字段 + 计价数量）
+ *
+ * 计价数量必须参与比较：金额相同但数量变化（如单价 100×2 变成 50×4）
+ * 同样是实质性的定价变更，需要留痕。
+ */
+const isSameSnapshot = (a, b) => (
+  SNAPSHOT_FIELDS.every(field => a[field] === b[field])
+  && readCount(a) === readCount(b)
+);
 
 /**
  * 计算明细文本：单价 ¥150.00 × 4 = ¥600.00，8.5折，计算金额 ¥510.00
  */
 const calcDetailText = (s) => {
   if (isBlank(s.unit_price)) return '未定价（询价）';
-  const qty = s.slot_count !== undefined ? ` × ${s.slot_count}` : '';
+  const count = readCount(s);
+  const qty = count !== undefined && count !== null ? ` × ${count}` : '';
   return `单价 ${money(s.unit_price)}${qty} = ${money(s.original_amount)}，${discount(s.discount_rate)}，计算金额 ${money(s.calculated_amount)}`;
 };
 
@@ -111,7 +142,7 @@ const buildDescription = (action, before, after, reasonChange) => {
   if (before.calculated_amount !== after.calculated_amount
     || before.unit_price !== after.unit_price
     || before.discount_rate !== after.discount_rate
-    || before.slot_count !== after.slot_count) {
+    || readCount(before) !== readCount(after)) {
     parts.push(`重新计算：${calcDetailText(before)} → ${calcDetailText(after)}`);
   }
   parts.push(`订单金额 ${money(before.amount)} → ${money(after.amount)}`);
@@ -160,14 +191,14 @@ const writeLog = async ({ orderType, order, action, before, after, reason, reaso
  * @param {Object} params
  * @param {String} params.orderType - 业务类型
  * @param {Object} params.order - 已创建的订单
- * @param {Number} [params.slotCount] - 计价数量
+ * @param {Number} [params.count] - 计价数量（设备预约=时间段数，动物订购=数量）
  * @param {String} [params.reason] - 调价原因（下单即带调整金额时）
  * @param {Number} params.operatorType - 操作人类型
  * @param {Number} params.operatorId - 操作人ID
  * @param {Object} params.transaction - 事务
  */
-const recordCreate = async ({ orderType, order, slotCount, reason, operatorType, operatorId, transaction }) => {
-  const after = pickSnapshot(order, slotCount);
+const recordCreate = async ({ orderType, order, count, reason, operatorType, operatorId, transaction }) => {
+  const after = pickSnapshot(order, count);
   return writeLog({ orderType, order, action: ACTION.CREATE, before: null, after, reason, operatorType, operatorId, transaction });
 };
 
@@ -177,12 +208,12 @@ const recordCreate = async ({ orderType, order, slotCount, reason, operatorType,
  * @param {Object} params.before - 变更前快照（pickSnapshot 结果）
  * @param {String|null} [params.beforeReason] - 变更前的调价说明
  * @param {Object} params.order - 变更后的订单
- * @param {Number} [params.slotCount] - 变更后计价数量
+ * @param {Number} [params.count] - 变更后计价数量（设备预约=时间段数，动物订购=数量）
  * @param {String|null} [params.reason] - 变更后的调价说明
  * @returns {Promise<Object|null>}
  */
-const recordChange = async ({ orderType, order, before, beforeReason = null, slotCount, reason, operatorType, operatorId, transaction }) => {
-  const after = pickSnapshot(order, slotCount);
+const recordChange = async ({ orderType, order, before, beforeReason = null, count, reason, operatorType, operatorId, transaction }) => {
+  const after = pickSnapshot(order, count);
   const reasonFrom = isBlank(beforeReason) ? null : beforeReason;
   const reasonTo = isBlank(reason) ? null : reason;
 
