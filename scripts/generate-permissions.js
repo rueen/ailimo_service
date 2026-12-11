@@ -400,11 +400,23 @@ function flattenPermissions(config) {
 
 /**
  * 主函数
+ *
+ * 同步策略：按 code 增量同步，不删除任何已有数据。
+ *
+ * 历史实现会先 `RolePermission.destroy({})` 再 `Permission.destroy({})`，
+ * 然后只重建权限、不重建角色授权，导致每次执行都会清空全部角色的权限配置。
+ * 现在改为：
+ *   - 已存在的权限：原地更新 name / parent_id / sort_order，**保持 ID 不变**
+ *   - 新增的权限：创建
+ *   - 配置中已移除的权限：默认只报告、不删除（避免级联删除角色授权）
+ *
+ * 因为 ID 保持不变，role_permissions 中的既有授权全部有效，
+ * 新增权限也不会影响原有授权。
  */
 async function main() {
   try {
     console.log('========================================');
-    console.log('开始批量生成权限数据');
+    console.log('开始同步权限数据（增量模式，不会清空角色授权）');
     console.log('========================================\n');
 
     // 1. 连接数据库
@@ -412,90 +424,110 @@ async function main() {
     logger.info('Database connection established successfully');
     console.log('✓ 数据库连接成功\n');
 
-    // 2. 清空现有权限数据
-    console.log('正在清空现有权限数据...');
-    
-    // 先删除角色权限关联
-    await db.RolePermission.destroy({ where: {} });
-    console.log('✓ 清空角色权限关联');
-    
-    // 再删除权限数据
-    await db.Permission.destroy({ where: {} });
-    console.log('✓ 清空权限数据\n');
-
-    // 3. 扁平化权限配置
+    // 2. 扁平化权限配置
     console.log('正在处理权限配置...');
     const flatPermissions = flattenPermissions(PERMISSION_CONFIG);
     console.log(`✓ 共处理 ${flatPermissions.length} 条权限\n`);
 
-    // 4. 创建权限数据（按层级顺序创建）
-    console.log('开始导入权限数据...');
-    
-    const parentIdMap = new Map(); // code -> id 映射
+    // 3. 载入已有权限（按 code 索引）
+    const existingList = await db.Permission.findAll({ order: [['id', 'ASC']] });
+    const existingByCode = new Map(existingList.map(p => [p.code, p]));
+    console.log(`✓ 数据库现有权限 ${existingList.length} 条\n`);
+
+    // 4. 按层级顺序同步（父级优先，保证 parent_id 可解析）
+    console.log('开始同步权限数据...');
+
+    const parentIdMap = new Map(); // code -> id
+    // 预先填充已存在权限的 id，使已有子权限能被正确解析
+    existingList.forEach(p => parentIdMap.set(p.code, p.id));
+
     let createdCount = 0;
+    let updatedCount = 0;
     const totalCount = flatPermissions.length;
 
-    // 循环创建，每次只创建父级已存在的权限
     let remaining = [...flatPermissions];
-    let lastCreatedCount = 0;
 
     while (remaining.length > 0) {
-      const toCreate = [];
+      const toProcess = [];
       const stillRemaining = [];
 
       for (const perm of remaining) {
-        // 检查父级是否已创建
         const parentId = perm.parent_code === 0 ? 0 : parentIdMap.get(perm.parent_code);
-        
+
         if (perm.parent_code === 0 || parentId) {
-          // 父级已存在，可以创建
-          toCreate.push({ ...perm, parentId });
+          toProcess.push({ ...perm, parentId });
         } else {
-          // 父级还未创建，等待下一轮
           stillRemaining.push(perm);
         }
       }
 
-      // 如果本轮没有创建任何权限，说明有循环依赖或错误
-      if (toCreate.length === 0) {
-        console.error('\n✗ 错误: 检测到权限依赖问题，以下权限无法创建：');
+      if (toProcess.length === 0) {
+        console.error('\n✗ 错误: 检测到权限依赖问题，以下权限无法同步：');
         stillRemaining.forEach(perm => {
           console.error(`  - ${perm.name} (${perm.code})，父级: ${perm.parent_code}`);
         });
-        throw new Error('权限依赖错误，无法继续创建');
+        throw new Error('权限依赖错误，无法继续同步');
       }
 
-      // 创建本轮可以创建的权限
-      for (const perm of toCreate) {
-        const created = await db.Permission.create({
-          name: perm.name,
-          code: perm.code,
-          parent_id: perm.parentId,
-          sort_order: perm.sort_order
-        });
-        
-        parentIdMap.set(perm.code, created.id);
-        createdCount++;
-        
-        // 判断层级
-        const level = perm.parent_code === 0 ? 1 : 
-          (parentIdMap.has(perm.parent_code) && 
-           flatPermissions.find(p => p.code === perm.parent_code)?.parent_code === 0) ? 2 : 3;
-        const levelLabel = level === 1 ? '一级' : level === 2 ? '二级' : level === 3 ? '三级' : `${level}级`;
-        
-        console.log(`✓ [${createdCount}/${totalCount}] 创建${levelLabel}权限: ${perm.name} (${perm.code})`);
+      for (const perm of toProcess) {
+        const existing = existingByCode.get(perm.code);
+
+        if (existing) {
+          // 原地更新：保持 ID 不变，role_permissions 授权不受影响
+          const needUpdate = existing.name !== perm.name
+            || Number(existing.parent_id || 0) !== Number(perm.parentId || 0)
+            || Number(existing.sort_order || 0) !== Number(perm.sort_order || 0);
+          if (needUpdate) {
+            await existing.update({
+              name: perm.name,
+              parent_id: perm.parentId,
+              sort_order: perm.sort_order
+            });
+            updatedCount++;
+            console.log(`~ 更新权限: ${perm.name} (${perm.code})`);
+          }
+          parentIdMap.set(perm.code, existing.id);
+        } else {
+          const created = await db.Permission.create({
+            name: perm.name,
+            code: perm.code,
+            parent_id: perm.parentId,
+            sort_order: perm.sort_order
+          });
+          parentIdMap.set(perm.code, created.id);
+          existingByCode.set(perm.code, created);
+          createdCount++;
+          console.log(`+ 新增权限: ${perm.name} (${perm.code})`);
+        }
       }
 
       remaining = stillRemaining;
     }
 
-    console.log('\n========================================');
-    console.log(`✓ 权限生成完成！共创建 ${createdCount} 条权限`);
+    // 5. 报告配置中已移除、但数据库仍存在的权限（不自动删除）
+    const configuredCodes = new Set(flatPermissions.map(p => p.code));
+    const orphaned = existingList.filter(p => !configuredCodes.has(p.code));
+    if (orphaned.length > 0) {
+      console.warn('\n⚠️  以下权限已不在配置中，但数据库仍保留（未自动删除，避免误删角色授权）：');
+      orphaned.forEach(p => console.warn(`  - ${p.name} (${p.code})`));
+      console.warn('  如需清理，请先在角色管理中移除相关授权，再手工删除。\n');
+    }
+
+    // 6. 提示新增权限需要授权
+    const newPermissions = flatPermissions.filter(p => !existingList.some(e => e.code === p.code));
+    if (newPermissions.length > 0) {
+      console.warn('\n⚠️  本次新增的权限默认未授予任何角色，请在「角色管理」中按需勾选：');
+      newPermissions.forEach(p => console.warn(`  - ${p.name} (${p.code})`));
+      console.warn('');
+    }
+
+    console.log('========================================');
+    console.log(`✓ 权限同步完成：新增 ${createdCount} 条，更新 ${updatedCount} 条，共 ${totalCount} 条`);
     console.log('========================================');
 
     process.exit(0);
   } catch (error) {
-    console.error('\n导入失败：', error);
+    console.error('\n同步失败：', error);
     logger.error(`Permission generation failed: ${error.message}`);
     process.exit(1);
   }
