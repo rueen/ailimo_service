@@ -214,6 +214,17 @@ const PERMISSION_CONFIG = {
           { name: '删除品系', code: 'animal_variety:delete' },
         ]
       },
+      // 动物订购价格
+      {
+        name: '订购价格',
+        code: 'animal_price',
+        children: [
+          { name: '价格列表', code: 'animal_price:list' },
+          { name: '新增价格', code: 'animal_price:create' },
+          { name: '编辑价格', code: 'animal_price:update' },
+          { name: '删除价格', code: 'animal_price:delete' },
+        ]
+      },
       // 动物规格管理
       {
         name: '规格管理',

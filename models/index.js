@@ -67,6 +67,7 @@ db.AnimalBrand = require('./AnimalBrand')(sequelize);
 db.AnimalVariety = require('./AnimalVariety')(sequelize);
 db.AnimalSpecification = require('./AnimalSpecification')(sequelize);
 db.AnimalRequirement = require('./AnimalRequirement')(sequelize);
+db.AnimalPrice = require('./AnimalPrice')(sequelize);
 db.AnimalOrder = require('./AnimalOrder')(sequelize);
 
 // 试剂耗材模型
@@ -140,6 +141,9 @@ db.ExperimentOperation.belongsTo(db.Administrator, { foreignKey: 'audit_by', as:
 
 // 动物订购关联
 db.AnimalVariety.belongsTo(db.AnimalBrand, { foreignKey: 'brand_id', as: 'brand' });
+
+db.AnimalPrice.belongsTo(db.AnimalVariety, { foreignKey: 'variety_id', as: 'variety' });
+db.AnimalPrice.belongsTo(db.AnimalSpecification, { foreignKey: 'specification_id', as: 'specification' });
 
 db.AnimalOrder.belongsTo(db.AnimalBrand, { foreignKey: 'brand_id', as: 'brand' });
 db.AnimalOrder.belongsTo(db.AnimalVariety, { foreignKey: 'variety_id', as: 'variety' });

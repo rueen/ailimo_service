@@ -113,6 +113,43 @@ module.exports = (sequelize) => {
       defaultValue: 1,
       comment: '数量'
     },
+    // ---------- 价格快照（下单/改单时由服务端计算，不接受客户端直接写入） ----------
+    unit_price: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '单价快照（元/只），NULL 表示下单时未定价'
+    },
+    original_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '原价 = 单价 × 数量'
+    },
+    discount_rate: {
+      type: DataTypes.DECIMAL(5, 2),
+      allowNull: false,
+      defaultValue: 100,
+      comment: '折扣快照（%），100 表示无折扣'
+    },
+    calculated_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '系统计算金额 = 原价 × 折扣'
+    },
+    manual_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '管理员手动调整金额，NULL 表示未调整'
+    },
+    amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '订单金额（最终），有手动调整金额时取手动金额，否则取系统计算金额'
+    },
+    price_remark: {
+      type: DataTypes.STRING(200),
+      allowNull: true,
+      comment: '调价说明（仅管理端可见）'
+    },
     status: {
       type: DataTypes.TINYINT,
       defaultValue: 0,

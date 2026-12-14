@@ -178,18 +178,18 @@ const UPDATABLE_FIELDS = ['equipment_id', 'user_id', 'time_slots', 'remark'];
 
 /**
  * 判断两组时间段是否相同（忽略顺序）
- * @param {Array} a
- * @param {Array} b
+ * @param {Array} left
+ * @param {Array} right
  * @returns {Boolean}
  */
-const isSameSlots = (a = [], b = []) => {
-  if (a.length !== b.length) return false;
-  const setB = new Set(b);
-  return a.every(slot => setB.has(slot));
+const isSameSlots = (left = [], right = []) => {
+  if (left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every(slot => rightSet.has(slot));
 };
 
 /**
- * 设备预约报价（管理端新增/编辑订单时实时预估价格）
+ * 设备预约报价（管理端新增订单时预估价格）
  * @param {Object} data - { equipment_id, user_id, time_slots }
  * @returns {Promise<Object>} 价格明细
  */
@@ -477,6 +477,8 @@ const createReservation = async (data, adminId = null) => {
 
 /**
  * 更新设备预约订单（仅限待审核状态）
+ * 设备、用户或时间段变化时按当前单价和折扣重新计算。
+ * 调整金额以本次提交为准：留空则用重算金额；填写了则保留，与原来的数字相同也保留。
  * @param {Number} id - 订单ID
  * @param {Object} data - 更新数据
  * @param {Number} adminId - 操作管理员ID（用于价格日志）
@@ -506,22 +508,9 @@ const updateReservation = async (id, data, adminId = null) => {
     UPDATABLE_FIELDS.forEach(field => {
       if (field in input) data[field] = input[field];
     });
-    const recalculatePrice = input.recalculate_price === true || input.recalculate_price === 'true';
-    const manualAmount = 'manual_amount' in input
+    let manualAmount = 'manual_amount' in input
       ? parseAmount(input.manual_amount, '调整金额')
       : reservation.manual_amount;
-
-    // 调价说明：无调整金额时清空；有调整金额时必填（空白视为未填写）
-    // 保证订单上的说明与日志中的原因始终一致，不能单独把说明改掉或清空而不留痕
-    const beforeRemark = reservation.price_remark;
-    let priceRemark = null;
-    if (manualAmount !== null) {
-      priceRemark = normalizePriceRemark('price_remark' in input ? input.price_remark : beforeRemark);
-      if (!priceRemark) {
-        throw new Error('有调整金额时必须填写调价说明');
-      }
-    }
-    data.price_remark = priceRemark;
 
     if (data.time_slots !== undefined) {
       data.time_slots = normalizeTimeSlots(data.time_slots);
@@ -556,28 +545,32 @@ const updateReservation = async (id, data, adminId = null) => {
       }
     }
 
-    // 价格处理：
-    // - 设备 / 时间段 / 用户发生变化，或明确要求重算时，按设备当前单价、用户当前折扣重新计算
-    // - 否则保留原价格快照（修改设备单价、用户折扣不影响已有订单）
     const equipmentId = data.equipment_id || reservation.equipment_id;
     const userId = data.user_id || reservation.user_id;
     const timeSlots = data.time_slots || reservation.time_slots;
     const priceFactorsChanged =
       Number(equipmentId) !== Number(reservation.equipment_id) ||
       Number(userId) !== Number(reservation.user_id) ||
-      !isSameSlots(timeSlots, reservation.time_slots);
+      !isSameSlots(timeSlots, reservation.time_slots || []);
 
-    let quote;
-    if (recalculatePrice || priceFactorsChanged) {
-      quote = await pricingService.quoteEquipment({ equipmentId, userId, timeSlots, transaction });
-    } else {
-      quote = {
+    const beforeRemark = reservation.price_remark;
+    let priceRemark = null;
+    if (manualAmount !== null) {
+      priceRemark = normalizePriceRemark('price_remark' in input ? input.price_remark : beforeRemark);
+      if (!priceRemark) {
+        throw new Error('有调整金额时必须填写调价说明');
+      }
+    }
+    data.price_remark = priceRemark;
+
+    const quote = priceFactorsChanged
+      ? await pricingService.quoteEquipment({ equipmentId, userId, timeSlots, transaction })
+      : {
         unit_price: reservation.unit_price,
         original_amount: reservation.original_amount,
         discount_rate: reservation.discount_rate,
         calculated_amount: reservation.calculated_amount
       };
-    }
     Object.assign(data, pricingService.buildPriceSnapshot(quote, manualAmount));
 
     await reservation.update(data, { transaction });
@@ -597,7 +590,7 @@ const updateReservation = async (id, data, adminId = null) => {
 
     await transaction.commit();
 
-    logger.info(`Equipment reservation updated: id=${id}, amount=${reservation.amount}, recalculated=${recalculatePrice || priceFactorsChanged}, priceLog=${priceLog ? priceLog.action : 'none'}, by=${adminId}`);
+    logger.info(`Equipment reservation updated: id=${id}, amount=${reservation.amount}, priceLog=${priceLog ? priceLog.action : 'none'}, by=${adminId}`);
   } catch (err) {
     await transaction.rollback();
     logger.error(`Update equipment reservation failed: ${err.message}`);

@@ -13,7 +13,8 @@ const { NO_DISCOUNT } = require('../common/pricingService');
  * key 为数据库字段名，value.business 为折扣日志中使用的业务标识
  */
 const DISCOUNT_FIELDS = {
-  equipment_discount: { label: '设备预约折扣', business: 'equipment' }
+  equipment_discount: { label: '设备预约折扣', business: 'equipment' },
+  animal_discount: { label: '动物订购折扣', business: 'animal' }
 };
 
 /**

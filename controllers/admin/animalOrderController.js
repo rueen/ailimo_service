@@ -53,8 +53,32 @@ const createOrder = async (req, res, next) => {
  */
 const updateOrder = async (req, res, next) => {
   try {
-    await animalOrderService.updateOrder(req.params.id, req.body);
+    await animalOrderService.updateOrder(req.params.id, req.body, req.userId);
     return response.success(res, null, '更新成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 动物订购报价
+ */
+const quoteOrder = async (req, res, next) => {
+  try {
+    const quote = await animalOrderService.quoteOrder(req.body);
+    return response.success(res, quote);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 获取订单价格日志
+ */
+const getOrderPriceLogs = async (req, res, next) => {
+  try {
+    const logs = await animalOrderService.getOrderPriceLogs(req.params.id);
+    return response.success(res, logs);
   } catch (err) {
     next(err);
   }
@@ -419,10 +443,62 @@ const exportOrderList = async (req, res, next) => {
   }
 };
 
+// ==================== 订购价格 ====================
+
+/**
+ * 获取订购价格列表
+ */
+const getPriceList = async (req, res, next) => {
+  try {
+    const result = await animalOrderService.getPriceList(req.query);
+    return response.success(res, result);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 新增订购价格
+ */
+const createPrice = async (req, res, next) => {
+  try {
+    const price = await animalOrderService.createPrice(req.body);
+    return response.success(res, price, '创建成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 更新订购价格
+ */
+const updatePrice = async (req, res, next) => {
+  try {
+    await animalOrderService.updatePrice(req.params.id, req.body);
+    return response.success(res, null, '更新成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 删除订购价格
+ */
+const deletePrice = async (req, res, next) => {
+  try {
+    await animalOrderService.deletePrice(req.params.id);
+    return response.success(res, null, '删除成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   // 订单管理
   getOrderList,
   getOrderDetail,
+  quoteOrder,
+  getOrderPriceLogs,
   createOrder,
   updateOrder,
   auditOrder,
@@ -457,5 +533,11 @@ module.exports = {
   getRequirementOptions,
   createRequirement,
   updateRequirement,
-  deleteRequirement
+  deleteRequirement,
+
+  // 订购价格
+  getPriceList,
+  createPrice,
+  updatePrice,
+  deletePrice
 };

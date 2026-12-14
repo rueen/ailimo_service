@@ -166,7 +166,9 @@ router.delete('/experiment-time-slots/:id', adminAuth, permission('experiment_ti
 // ==================== 动物订购 ====================
 // 动物订单
 router.get('/animal-orders/export', adminAuth, permission('animal_order:list'), animalOrderController.exportOrderList);
+router.post('/animal-orders/quote', adminAuth, permission(['animal_order:create', 'animal_order:update']), animalOrderController.quoteOrder);
 router.get('/animal-orders', adminAuth, permission('animal_order:list'), animalOrderController.getOrderList);
+router.get('/animal-orders/:id/price-logs', adminAuth, permission('animal_order:detail'), animalOrderController.getOrderPriceLogs);
 router.get('/animal-orders/:id', adminAuth, permission('animal_order:detail'), animalOrderController.getOrderDetail);
 router.post('/animal-orders', adminAuth, permission('animal_order:create'), animalOrderController.createOrder);
 router.put('/animal-orders/:id', adminAuth, permission('animal_order:update'), animalOrderController.updateOrder);
@@ -202,6 +204,12 @@ router.get('/animal-requirements/options', adminAuth, animalOrderController.getR
 router.post('/animal-requirements', adminAuth, permission('animal_requirement:create'), animalOrderController.createRequirement);
 router.put('/animal-requirements/:id', adminAuth, permission('animal_requirement:update'), animalOrderController.updateRequirement);
 router.delete('/animal-requirements/:id', adminAuth, permission('animal_requirement:delete'), animalOrderController.deleteRequirement);
+
+// 动物订购价格
+router.get('/animal-prices', adminAuth, permission('animal_price:list'), animalOrderController.getPriceList);
+router.post('/animal-prices', adminAuth, permission('animal_price:create'), animalOrderController.createPrice);
+router.put('/animal-prices/:id', adminAuth, permission('animal_price:update'), animalOrderController.updatePrice);
+router.delete('/animal-prices/:id', adminAuth, permission('animal_price:delete'), animalOrderController.deletePrice);
 
 // ==================== 试剂耗材订购 ====================
 // 试剂订单

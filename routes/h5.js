@@ -41,6 +41,7 @@ router.post('/equipment-orders/quote', h5Auth, orderController.quoteEquipmentRes
 router.post('/equipment-orders', h5Auth, orderController.createEquipmentReservation);
 router.post('/cage-orders', h5Auth, orderController.createCageReservation);
 router.post('/experiment-orders', h5Auth, orderController.createExperimentOperation);
+router.post('/animal-orders/quote', h5Auth, orderController.quoteAnimalOrder);
 router.post('/animal-orders', h5Auth, orderController.createAnimalOrder);
 router.post('/reagent-orders', h5Auth, orderController.createReagentOrder);
 

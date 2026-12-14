@@ -390,7 +390,29 @@ const createExperimentOperation = async (userId, data) => {
 // ==================== 动物订购 ====================
 
 /**
+ * 动物订购报价（下单前预估价格，折扣取当前登录用户）
+ * @param {Number} userId - 用户ID
+ * @param {Object} data - { variety_id, specification_id, gender, quantity }
+ * @returns {Promise<Object>} 价格明细
+ */
+const quoteAnimalOrder = async (userId, data) => {
+  const { variety_id, specification_id, gender, quantity } = data || {};
+  const count = Number(quantity);
+  if (!Number.isInteger(count) || count < 1 || count > 99999) {
+    throw new Error('数量必须是 1-99999 的整数');
+  }
+  return pricingService.quoteAnimal({
+    varietyId: variety_id,
+    specificationId: specification_id,
+    gender,
+    quantity: count,
+    userId
+  });
+};
+
+/**
  * 创建动物订单
+ * 价格按当前目录单价和用户折扣计算，忽略客户端传入的金额字段。
  * @param {Number} userId - 用户ID
  * @param {Object} data - 订单数据
  * @returns {Promise<Object>}
@@ -399,30 +421,89 @@ const createAnimalOrder = async (userId, data) => {
   const transaction = await db.sequelize.transaction();
   
   try {
-    // 验证地区ID
-    const regionValidation = await validator.validateRegionIds(data.province_id, data.city_id, data.district_id);
+    const input = data || {};
+    const regionValidation = await validator.validateRegionIds(input.province_id, input.city_id, input.district_id);
     if (!regionValidation.valid) {
       throw new Error(regionValidation.message);
     }
 
-    // 生成订单号
+    const user = await db.User.findByPk(userId, { transaction });
+    if (!user) {
+      throw new Error('用户不存在');
+    }
+
+    const quantity = Number(input.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99999) {
+      throw new Error('数量必须是 1-99999 的整数');
+    }
+    const gender = Number(input.gender);
+    if (![0, 1, 2].includes(gender)) {
+      throw new Error('性别不正确');
+    }
+
+    const variety = await db.AnimalVariety.findByPk(input.variety_id, { transaction });
+    if (!variety) {
+      throw new Error('品系不存在');
+    }
+    if (Number(variety.brand_id) !== Number(input.brand_id)) {
+      throw new Error('品系不属于所选品牌');
+    }
+    const spec = await db.AnimalSpecification.findByPk(input.specification_id, { transaction });
+    if (!spec) {
+      throw new Error('规格不存在');
+    }
+
     const { generateOrderSn, ORDER_PREFIX } = require('../../utils/orderSn');
     const { ORDER_SOURCE } = require('../../utils/constants');
     const orderSn = await generateOrderSn(ORDER_PREFIX.ANIMAL, transaction);
 
+    const quote = await pricingService.quoteAnimal({
+      varietyId: input.variety_id,
+      specificationId: input.specification_id,
+      gender,
+      quantity,
+      userId,
+      transaction
+    });
+
     const order = await db.AnimalOrder.create({
-      ...data,
+      brand_id: input.brand_id,
+      variety_id: input.variety_id,
+      specification_id: input.specification_id,
+      gender,
+      quantity,
+      supervisor_name: input.supervisor_name,
+      orderer_name: input.orderer_name,
+      contact_phone: input.contact_phone,
+      delivery_date: input.delivery_date,
+      province_id: input.province_id,
+      city_id: input.city_id,
+      district_id: input.district_id,
+      address: input.address,
+      environment_id: input.environment_id,
+      requirement_id: input.requirement_id,
+      need_ear_tag: input.need_ear_tag ? 1 : 0,
+      remark: input.remark,
+      ...pricingService.buildPriceSnapshot(quote),
       user_id: userId,
       order_sn: orderSn,
-      status: 0, // 待审核
+      status: 0,
       source: ORDER_SOURCE.USER,
       created_by_admin_id: null
     }, { transaction });
 
+    await priceLogService.recordCreate({
+      orderType: priceLogService.ORDER_TYPE.ANIMAL,
+      order,
+      count: quantity,
+      operatorType: priceLogService.OPERATOR_TYPE.USER,
+      operatorId: userId,
+      transaction
+    });
+
     await transaction.commit();
-    logger.info(`Animal order created by user: userId=${userId}, orderId=${order.id}, sn=${orderSn}`);
+    logger.info(`Animal order created by user: userId=${userId}, orderId=${order.id}, sn=${orderSn}, amount=${order.amount}`);
     
-    // 发送新订单通知给管理员
     const { sendNewOrderNotification } = require('../../utils/sms');
     await sendNewOrderNotification('sms_animal_order', '动物订购');
     
@@ -1563,6 +1644,7 @@ module.exports = {
   // 订单提交
   createEquipmentReservation,
   quoteEquipmentReservation,
+  quoteAnimalOrder,
   createCageReservation,
   createExperimentOperation,
   createAnimalOrder,

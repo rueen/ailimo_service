@@ -4,6 +4,126 @@
 const db = require('../../models');
 const logger = require('../../config/logger');
 const { Op } = require('sequelize');
+const pricingService = require('../common/pricingService');
+const priceLogService = require('../common/priceLogService');
+const { validator } = require('../../utils');
+const { parseAmount, isBlank } = require('../../utils/money');
+
+/**
+ * 规范化调价说明：去除首尾空白，空白视为未填写
+ * @param {*} remark
+ * @returns {String|null}
+ */
+const normalizePriceRemark = (remark) => {
+  if (isBlank(remark)) return null;
+  const text = String(remark).trim();
+  return text ? text.slice(0, 200) : null;
+};
+
+/** 管理端编辑订单允许修改的业务字段（价格字段由服务端计算） */
+const UPDATABLE_FIELDS = [
+  'brand_id', 'variety_id', 'specification_id', 'gender',
+  'supervisor_name', 'orderer_name', 'contact_phone', 'delivery_date',
+  'province_id', 'city_id', 'district_id', 'address',
+  'environment_id', 'requirement_id', 'user_id', 'need_ear_tag', 'quantity', 'remark'
+];
+
+/**
+ * 校验数量
+ * @param {*} value
+ * @returns {Number}
+ */
+const parseQuantity = (value) => {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 1 || num > 99999) {
+    throw new Error('数量必须是 1-99999 的整数');
+  }
+  return num;
+};
+
+/**
+ * 校验性别
+ * @param {*} value
+ * @returns {Number}
+ */
+const parseGender = (value) => {
+  const num = Number(value);
+  if (![0, 1, 2].includes(num)) {
+    throw new Error('性别不正确');
+  }
+  return num;
+};
+
+/**
+ * 是否打耳标规范为 0/1
+ * @param {*} value
+ * @returns {Number}
+ */
+const parseEarTag = (value) => (value === true || value === 1 || value === '1' ? 1 : 0);
+
+/**
+ * 校验详细地址非空，并去掉首尾空白
+ * @param {*} address
+ * @returns {String}
+ */
+const parseAddress = (address) => {
+  const text = String(address ?? '').trim();
+  if (!text) {
+    throw new Error('请输入详细地址');
+  }
+  return text.slice(0, 200);
+};
+
+/**
+ * 校验收货省市区必须同时选择，且省、市、区层级匹配
+ * @param {Number} provinceId
+ * @param {Number} cityId
+ * @param {Number} districtId
+ * @returns {Promise<void>}
+ */
+const assertRegion = async (provinceId, cityId, districtId) => {
+  if (!provinceId || !cityId || !districtId) {
+    throw new Error('请选择完整的省市区');
+  }
+  const result = await validator.validateRegionIds(provinceId, cityId, districtId);
+  if (!result.valid) {
+    throw new Error(result.message);
+  }
+};
+
+/**
+ * 校验品牌、品系、规格是否存在且品系属于该品牌
+ * @param {Object} params
+ * @returns {Promise<void>}
+ */
+const assertCatalog = async ({ brand_id, variety_id, specification_id, transaction }) => {
+  const brand = await db.AnimalBrand.findByPk(brand_id, { transaction });
+  if (!brand) {
+    throw new Error('品牌不存在');
+  }
+  const variety = await db.AnimalVariety.findByPk(variety_id, { transaction });
+  if (!variety) {
+    throw new Error('品系不存在');
+  }
+  if (Number(variety.brand_id) !== Number(brand_id)) {
+    throw new Error('品系不属于所选品牌');
+  }
+  const spec = await db.AnimalSpecification.findByPk(specification_id, { transaction });
+  if (!spec) {
+    throw new Error('规格不存在');
+  }
+};
+
+/**
+ * 规范化价格备注类文本
+ * @param {*} value
+ * @returns {String|null}
+ */
+const normalizePriceText = (value) => {
+  if (isBlank(value)) return null;
+  const text = String(value).trim();
+  return text ? text.slice(0, 200) : null;
+};
 
 // ==================== 订单管理 ====================
 
@@ -153,7 +273,44 @@ const getOrderDetail = async (id) => {
 };
 
 /**
+ * 动物订购报价（管理端新增/编辑订单时实时预估价格）
+ * @param {Object} data - { variety_id, specification_id, gender, quantity, user_id }
+ * @returns {Promise<Object>} 价格明细
+ */
+const quoteOrder = async (data) => {
+  const { variety_id, specification_id, gender, quantity, user_id } = data || {};
+  const count = parseQuantity(quantity);
+  return pricingService.quoteAnimal({
+    varietyId: variety_id,
+    specificationId: specification_id,
+    gender,
+    quantity: count,
+    userId: user_id || null
+  });
+};
+
+/**
+ * 获取订单价格日志（调价审计，按时间倒序）
+ * @param {Number} id - 订单ID
+ * @returns {Promise<Array>}
+ */
+const getOrderPriceLogs = async (id) => {
+  try {
+    const exists = await db.AnimalOrder.count({ where: { id } });
+    if (!exists) {
+      throw new Error('订单不存在');
+    }
+    return await priceLogService.getOrderLogs(priceLogService.ORDER_TYPE.ANIMAL, id);
+  } catch (error) {
+    logger.error(`Get animal order price logs failed: id=${id}`, error);
+    throw error;
+  }
+};
+
+/**
  * 创建动物订单（管理端）
+ * 价格按当前目录单价和用户折扣计算，不接受客户端直接传入金额。
+ * 省市区和详细地址必填。
  * @param {Object} data - 订单数据
  * @param {Number} adminId - 管理员ID（可选）
  * @returns {Promise<Object>}
@@ -162,21 +319,84 @@ const createOrder = async (data, adminId = null) => {
   const transaction = await db.sequelize.transaction();
   
   try {
-    // 生成订单号
+    const input = data || {};
+    const manualAmount = parseAmount(input.manual_amount, '调整金额');
+    const priceRemark = manualAmount === null ? null : normalizePriceRemark(input.price_remark);
+    if (manualAmount !== null && !priceRemark) {
+      throw new Error('填写调整金额时必须填写调价说明');
+    }
+    if (!input.user_id) {
+      throw new Error('请选择用户');
+    }
+    await assertRegion(input.province_id, input.city_id, input.district_id);
+    const address = parseAddress(input.address);
+
+    const quantity = parseQuantity(input.quantity);
+    const gender = parseGender(input.gender);
+    await assertCatalog({
+      brand_id: input.brand_id,
+      variety_id: input.variety_id,
+      specification_id: input.specification_id,
+      transaction
+    });
+
+    const user = await db.User.findByPk(input.user_id, { transaction });
+    if (!user) {
+      throw new Error('用户不存在');
+    }
+
     const { generateOrderSn, ORDER_PREFIX } = require('../../utils/orderSn');
     const { ORDER_SOURCE } = require('../../utils/constants');
     const orderSn = await generateOrderSn(ORDER_PREFIX.ANIMAL, transaction);
 
-    // 设置订单字段
-    data.order_sn = orderSn;
-    data.status = 0; // 待审核
-    data.source = adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER;
-    data.created_by_admin_id = adminId || null;
+    const quote = await pricingService.quoteAnimal({
+      varietyId: input.variety_id,
+      specificationId: input.specification_id,
+      gender,
+      quantity,
+      userId: input.user_id,
+      transaction
+    });
 
-    const order = await db.AnimalOrder.create(data, { transaction });
-    
+    const order = await db.AnimalOrder.create({
+      brand_id: input.brand_id,
+      variety_id: input.variety_id,
+      specification_id: input.specification_id,
+      gender,
+      supervisor_name: input.supervisor_name,
+      orderer_name: input.orderer_name,
+      contact_phone: input.contact_phone,
+      delivery_date: input.delivery_date,
+      province_id: input.province_id,
+      city_id: input.city_id,
+      district_id: input.district_id,
+      address,
+      environment_id: input.environment_id,
+      requirement_id: input.requirement_id,
+      user_id: input.user_id,
+      need_ear_tag: parseEarTag(input.need_ear_tag),
+      quantity,
+      remark: input.remark,
+      ...pricingService.buildPriceSnapshot(quote, manualAmount),
+      price_remark: priceRemark,
+      order_sn: orderSn,
+      status: 0,
+      source: adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER,
+      created_by_admin_id: adminId || null
+    }, { transaction });
+
+    await priceLogService.recordCreate({
+      orderType: priceLogService.ORDER_TYPE.ANIMAL,
+      order,
+      count: quantity,
+      reason: order.price_remark,
+      operatorType: adminId ? priceLogService.OPERATOR_TYPE.ADMIN : priceLogService.OPERATOR_TYPE.USER,
+      operatorId: adminId || input.user_id,
+      transaction
+    });
+
     await transaction.commit();
-    logger.info(`Animal order created: id=${order.id}, sn=${orderSn}, source=${data.source}`);
+    logger.info(`Animal order created: id=${order.id}, sn=${orderSn}, amount=${order.amount}`);
     return order;
   } catch (error) {
     await transaction.rollback();
@@ -186,25 +406,119 @@ const createOrder = async (data, adminId = null) => {
 };
 
 /**
- * 更新动物订单（仅限待审核状态）
+ * 更新动物订单
+ * 品系、规格、性别、数量或用户变化时，按当前单价和折扣重新计算订单金额。
+ * 调整金额以本次提交为准：留空则用重算金额；填写了则使用该金额，与原来的数字相同也保留。
  * @param {Number} id - 订单ID
  * @param {Object} data - 更新数据
+ * @param {Number} [adminId] - 操作管理员ID（用于价格日志）
  * @returns {Promise<void>}
  */
-const updateOrder = async (id, data) => {
+const updateOrder = async (id, data, adminId = null) => {
+  const transaction = await db.sequelize.transaction();
+
   try {
-    const order = await db.AnimalOrder.findByPk(id);
+    const order = await db.AnimalOrder.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
     if (!order) {
       throw new Error('订单不存在');
     }
+    const beforePrice = priceLogService.pickSnapshot(order, order.quantity);
 
-    // if (order.status !== 0) {
-    //   throw new Error('只有待审核的订单才能修改');
-    // }
+    const input = data || {};
+    const updates = {};
+    UPDATABLE_FIELDS.forEach((field) => {
+      if (field in input) updates[field] = input[field];
+    });
+    if ('gender' in updates) updates.gender = parseGender(updates.gender);
+    if ('quantity' in updates) updates.quantity = parseQuantity(updates.quantity);
+    if ('need_ear_tag' in updates) updates.need_ear_tag = parseEarTag(updates.need_ear_tag);
+    const regionTouched = ['province_id', 'city_id', 'district_id'].some((field) => field in input);
+    if (regionTouched) {
+      await assertRegion(input.province_id, input.city_id, input.district_id);
+    }
+    if ('address' in input) {
+      updates.address = parseAddress(input.address);
+    }
 
-    await order.update(data);
-    logger.info(`Animal order updated: id=${id}`);
+    let manualAmount = 'manual_amount' in input
+      ? parseAmount(input.manual_amount, '调整金额')
+      : order.manual_amount;
+
+    const brandId = updates.brand_id || order.brand_id;
+    const varietyId = updates.variety_id || order.variety_id;
+    const specificationId = updates.specification_id || order.specification_id;
+    const gender = updates.gender !== undefined ? updates.gender : order.gender;
+    const quantity = updates.quantity !== undefined ? updates.quantity : order.quantity;
+    const userId = updates.user_id || order.user_id;
+
+    await assertCatalog({
+      brand_id: brandId,
+      variety_id: varietyId,
+      specification_id: specificationId,
+      transaction
+    });
+    if (updates.user_id) {
+      const user = await db.User.findByPk(userId, { transaction });
+      if (!user) {
+        throw new Error('用户不存在');
+      }
+    }
+
+    const priceFactorsChanged =
+      Number(varietyId) !== Number(order.variety_id) ||
+      Number(specificationId) !== Number(order.specification_id) ||
+      Number(gender) !== Number(order.gender) ||
+      Number(quantity) !== Number(order.quantity) ||
+      Number(userId) !== Number(order.user_id);
+
+    const beforeRemark = order.price_remark;
+    let priceRemark = null;
+    if (manualAmount !== null) {
+      priceRemark = normalizePriceRemark('price_remark' in input ? input.price_remark : beforeRemark);
+      if (!priceRemark) {
+        throw new Error('有调整金额时必须填写调价说明');
+      }
+    }
+    updates.price_remark = priceRemark;
+
+    const quote = priceFactorsChanged
+      ? await pricingService.quoteAnimal({
+        varietyId,
+        specificationId,
+        gender,
+        quantity,
+        userId,
+        transaction
+      })
+      : {
+        unit_price: order.unit_price,
+        original_amount: order.original_amount,
+        discount_rate: order.discount_rate,
+        calculated_amount: order.calculated_amount
+      };
+    Object.assign(updates, pricingService.buildPriceSnapshot(quote, manualAmount));
+
+    await order.update(updates, { transaction });
+
+    await priceLogService.recordChange({
+      orderType: priceLogService.ORDER_TYPE.ANIMAL,
+      order,
+      before: beforePrice,
+      beforeReason: beforeRemark,
+      count: quantity,
+      reason: order.price_remark,
+      operatorType: priceLogService.OPERATOR_TYPE.ADMIN,
+      operatorId: adminId,
+      transaction
+    });
+
+    await transaction.commit();
+    logger.info(`Animal order updated: id=${id}, amount=${order.amount}`);
   } catch (error) {
+    await transaction.rollback();
     logger.error(`Update animal order failed: id=${id}`, error);
     throw error;
   }
@@ -979,10 +1293,169 @@ const exportOrderList = async (params) => {
   }
 };
 
+// ==================== 订购价格 ====================
+
+/**
+ * 获取订购价格列表
+ * @param {Object} params - 查询参数
+ * @returns {Promise<Object>}
+ */
+const getPriceList = async (params) => {
+  try {
+    const { page = 1, pageSize = 10, brand_id, variety_id, specification_id } = params;
+    const varietyWhere = {};
+    if (brand_id) varietyWhere.brand_id = brand_id;
+
+    const where = {};
+    if (variety_id) where.variety_id = variety_id;
+    if (specification_id) where.specification_id = specification_id;
+
+    const offset = (page - 1) * pageSize;
+    const hasVarietyWhere = Object.keys(varietyWhere).length > 0;
+    const { count, rows } = await db.AnimalPrice.findAndCountAll({
+      where,
+      include: [
+        {
+          model: db.AnimalVariety,
+          as: 'variety',
+          attributes: ['id', 'name', 'brand_id'],
+          where: hasVarietyWhere ? varietyWhere : undefined,
+          required: hasVarietyWhere,
+          include: [{ model: db.AnimalBrand, as: 'brand', attributes: ['id', 'name'] }]
+        },
+        { model: db.AnimalSpecification, as: 'specification', attributes: ['id', 'name'] }
+      ],
+      offset,
+      limit: parseInt(pageSize),
+      order: [['id', 'DESC']],
+      distinct: true,
+      col: 'id'
+    });
+
+    return {
+      list: rows,
+      total: count,
+      page: parseInt(page),
+      pageSize: parseInt(pageSize)
+    };
+  } catch (error) {
+    logger.error('Get animal price list failed:', error);
+    throw error;
+  }
+};
+
+/**
+ * 是否按雌雄分别定价
+ * @param {*} value
+ * @returns {Boolean}
+ */
+const isSplitByGender = (value) => value === true || value === 1 || value === '1';
+
+/**
+ * 组装价格写入字段。未分开时只保留统一单价，分开时只保留雌雄单价。
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const buildPricePayload = async (data) => {
+  const variety = await db.AnimalVariety.findByPk(data.variety_id);
+  if (!variety) {
+    throw new Error('品系不存在');
+  }
+  const spec = await db.AnimalSpecification.findByPk(data.specification_id);
+  if (!spec) {
+    throw new Error('规格不存在');
+  }
+  const split = isSplitByGender(data.split_by_gender);
+  return {
+    variety_id: variety.id,
+    specification_id: spec.id,
+    split_by_gender: split ? 1 : 0,
+    price: split ? null : parseAmount(data.price, '单价'),
+    female_price: split ? parseAmount(data.female_price, '雌性单价') : null,
+    male_price: split ? parseAmount(data.male_price, '雄性单价') : null,
+    price_note: normalizePriceText(data.price_note)
+  };
+};
+
+/**
+ * 新增订购价格
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const createPrice = async (data) => {
+  try {
+    const payload = await buildPricePayload(data);
+    const existing = await db.AnimalPrice.findOne({
+      where: { variety_id: payload.variety_id, specification_id: payload.specification_id }
+    });
+    if (existing) {
+      throw new Error('该品系和规格的价格已存在');
+    }
+    const price = await db.AnimalPrice.create(payload);
+    logger.info(`Animal price created: id=${price.id}`);
+    return price;
+  } catch (error) {
+    logger.error('Create animal price failed:', error);
+    throw error;
+  }
+};
+
+/**
+ * 更新订购价格
+ * @param {Number} id
+ * @param {Object} data
+ * @returns {Promise<void>}
+ */
+const updatePrice = async (id, data) => {
+  try {
+    const price = await db.AnimalPrice.findByPk(id);
+    if (!price) {
+      throw new Error('价格不存在');
+    }
+    const payload = await buildPricePayload(data);
+    const existing = await db.AnimalPrice.findOne({
+      where: {
+        variety_id: payload.variety_id,
+        specification_id: payload.specification_id,
+        id: { [Op.ne]: id }
+      }
+    });
+    if (existing) {
+      throw new Error('该品系和规格的价格已存在');
+    }
+    await price.update(payload);
+    logger.info(`Animal price updated: id=${id}`);
+  } catch (error) {
+    logger.error(`Update animal price failed: id=${id}`, error);
+    throw error;
+  }
+};
+
+/**
+ * 删除订购价格（不影响已有订单快照）
+ * @param {Number} id
+ * @returns {Promise<void>}
+ */
+const deletePrice = async (id) => {
+  try {
+    const price = await db.AnimalPrice.findByPk(id);
+    if (!price) {
+      throw new Error('价格不存在');
+    }
+    await price.destroy();
+    logger.info(`Animal price deleted: id=${id}`);
+  } catch (error) {
+    logger.error(`Delete animal price failed: id=${id}`, error);
+    throw error;
+  }
+};
+
 module.exports = {
   // 订单管理
   getOrderList,
   getOrderDetail,
+  quoteOrder,
+  getOrderPriceLogs,
   createOrder,
   updateOrder,
   auditOrder,
@@ -1017,5 +1490,11 @@ module.exports = {
   getRequirementOptions,
   createRequirement,
   updateRequirement,
-  deleteRequirement
+  deleteRequirement,
+
+  // 订购价格
+  getPriceList,
+  createPrice,
+  updatePrice,
+  deletePrice
 };
