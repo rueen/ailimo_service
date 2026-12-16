@@ -31,6 +31,20 @@ const errorHandler = (err, req, res, next) => {
   if (err.name === 'SequelizeDatabaseError') {
     return response.serverError(res, '数据库操作失败');
   }
+
+  // 外键约束错误：不要把库名、表名、约束名原样返回前端
+  //
+  // 父表/子表两个方向的含义完全不同，文案必须分开：
+  //   reltype='parent'（errno 1451）：要删/改的记录仍被其他表引用
+  //   reltype='child' （errno 1452）：要写入的记录引用了不存在的父记录
+  // Sequelize 已在 MySQL 方言里按 errno 填好 reltype，直接用即可。
+  if (err.name === 'SequelizeForeignKeyConstraintError') {
+    logger.warn(`Foreign key constraint violated: reltype=${err.reltype || '-'}, table=${err.table || '-'}, ${err.message}`);
+    if (err.reltype === 'child') {
+      return response.badRequest(res, '关联的数据不存在，请刷新后重试');
+    }
+    return response.badRequest(res, '该记录被其他数据引用，无法执行此操作');
+  }
   
   // JWT错误
   if (err.name === 'JsonWebTokenError') {

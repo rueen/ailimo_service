@@ -90,7 +90,8 @@ const getOperationList = async (params) => {
         {
           model: db.Administrator,
           as: 'auditBy',
-          attributes: ['id', 'username']
+          attributes: ['id', 'username'],
+          paranoid: false
         }
       ],
       offset,
@@ -146,7 +147,8 @@ const getOperationDetail = async (id) => {
         {
           model: db.Administrator,
           as: 'auditBy',
-          attributes: ['id', 'username']
+          attributes: ['id', 'username'],
+          paranoid: false
         }
       ]
     });
@@ -784,7 +786,7 @@ const exportOperationList = async (params) => {
           required: hasUserWhere
         },
         { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false }
       ],
       order: [['created_at', 'DESC']],
     });

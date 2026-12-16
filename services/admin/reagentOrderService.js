@@ -62,7 +62,8 @@ const getOrderList = async (params) => {
         {
           model: db.Administrator,
           as: 'auditBy',
-          attributes: ['id', 'username']
+          attributes: ['id', 'username'],
+          paranoid: false
         }
       ],
       offset,
@@ -98,7 +99,7 @@ const getOrderDetail = async (id) => {
       include: [
         { model: db.User, as: 'user' },
         { model: db.Handler, as: 'handler' },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] },
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false },
         { model: db.Region, as: 'province' },
         { model: db.Region, as: 'city' },
         { model: db.Region, as: 'district' }
@@ -382,7 +383,7 @@ const exportOrderList = async (params) => {
       include: [
         { model: db.User, as: 'user', attributes: ['id', 'name', 'phone'] },
         { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false }
       ],
       order: [['created_at', 'DESC']],
     });

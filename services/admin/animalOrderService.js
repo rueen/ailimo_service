@@ -204,7 +204,8 @@ const getOrderList = async (params) => {
         {
           model: db.Administrator,
           as: 'auditBy',
-          attributes: ['id', 'username']
+          attributes: ['id', 'username'],
+          paranoid: false
         },
         { model: db.Region, as: 'province', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'city', attributes: ['id', 'name', 'code'] },
@@ -248,7 +249,7 @@ const getOrderDetail = async (id) => {
         { model: db.EnvironmentType, as: 'environment' },
         { model: db.User, as: 'user' },
         { model: db.Handler, as: 'handler' },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] },
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false },
         { model: db.Region, as: 'province', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'city', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'district', attributes: ['id', 'name', 'code'] }
@@ -1271,7 +1272,7 @@ const exportOrderList = async (params) => {
         { model: db.EnvironmentType, as: 'environment', attributes: ['id', 'name'] },
         { model: db.User, as: 'user', attributes: ['id', 'name', 'phone'] },
         { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] },
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false },
         { model: db.Region, as: 'province', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'city', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'district', attributes: ['id', 'name', 'code'] }

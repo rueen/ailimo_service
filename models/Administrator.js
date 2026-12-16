@@ -1,5 +1,11 @@
 /**
  * 管理员模型
+ *
+ * 采用软删除（paranoid）：administrators 是多张业务表的审计主体，
+ * users / equipment_reservations / cage_reservations / experiment_operations /
+ * animal_orders / reagent_orders 都通过 audit_by 指向它。
+ * 物理删除会因外键约束而失败，置空 audit_by 又会丢失审计线索，
+ * 因此删除只写 deleted_at，行本身保留。
  */
 const { DataTypes } = require('sequelize');
 
@@ -42,12 +48,20 @@ module.exports = (sequelize) => {
     last_login_ip: {
       type: DataTypes.STRING(50),
       comment: '最后登录IP'
+    },
+    deleted_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+      comment: '删除时间，NULL 表示未删除'
     }
   }, {
     tableName: 'administrators',
     timestamps: true,
     createdAt: 'created_at',
     updatedAt: 'updated_at',
+    // 软删除：destroy() 只写 deleted_at，行保留，audit_by 关联仍然有效
+    paranoid: true,
+    deletedAt: 'deleted_at',
     indexes: [
       { fields: ['username'] },
       { fields: ['role_id'] }

@@ -38,11 +38,14 @@ const permission = (permissionCode) => {
       });
       
       if (!admin) {
-        return response.unauthorized(res, '管理员不存在');
+        return response.unauthorized(res, '账号不存在或已被删除，请重新登录');
       }
-      
+
+      // 账号存在性与禁用状态在 adminAuth 已校验过，这里是纵深防御：
+      // 万一将来有路由漏挂 adminAuth，也不会让禁用账号通过。
+      // 与 adminAuth 一致返回 401，前端才会清理登录态而不是只弹提示。
       if (admin.status === 0) {
-        return response.forbidden(res, '账号已被禁用');
+        return response.unauthorized(res, '账号已被禁用，请联系管理员');
       }
       
       // 超级管理员拥有所有权限

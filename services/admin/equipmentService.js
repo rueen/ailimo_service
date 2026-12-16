@@ -276,7 +276,7 @@ const buildReservationQuery = (params = {}) => {
       required: hasUserWhere
     },
     { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-    { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
+    { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false }
   ];
 
   return { where, include };
@@ -362,7 +362,7 @@ const getReservationDetail = async (id) => {
         { model: db.Equipment, as: 'equipment', attributes: ['id', 'name', 'details'] },
         { model: db.User, as: 'user', attributes: ['id', 'name', 'phone'] },
         { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false }
       ]
     });
 

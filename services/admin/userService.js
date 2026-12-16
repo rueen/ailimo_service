@@ -129,7 +129,7 @@ const getUserList = async (params) => {
         { model: db.Organization, as: 'organization', attributes: ['id', 'name'] },
         { model: db.Department, as: 'department', attributes: ['id', 'name'] },
         { model: db.ResearchGroup, as: 'research_group', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] },
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false },
         { model: db.Region, as: 'province', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'city', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'district', attributes: ['id', 'name', 'code'] }
@@ -173,7 +173,7 @@ const getUserDetail = async (userId) => {
         { model: db.Organization, as: 'organization', attributes: ['id', 'name'] },
         { model: db.Department, as: 'department', attributes: ['id', 'name'] },
         { model: db.ResearchGroup, as: 'research_group', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] },
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false },
         { model: db.Region, as: 'province', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'city', attributes: ['id', 'name', 'code'] },
         { model: db.Region, as: 'district', attributes: ['id', 'name', 'code'] }

@@ -232,6 +232,12 @@ const getAdministratorDetail = async (id) => {
 
 /**
  * 创建管理员
+ *
+ * 注意：username 上有唯一索引，软删除的管理员仍占用用户名。
+ * 这里用 paranoid: false 连已删除记录一起查，
+ * 以便给出"该用户名属于已删除的管理员"这种可操作的提示，
+ * 而不是让前端看到"用户名已存在"却查不到这个人。
+ *
  * @param {Object} data - 管理员数据
  * @returns {Promise<Object>}
  */
@@ -239,9 +245,15 @@ const createAdministrator = async (data) => {
   try {
     const { username, password, remark, roleId, status = 1 } = data;
 
-    // 验证用户名是否已存在
-    const existing = await db.Administrator.findOne({ where: { username } });
+    // 验证用户名是否已存在（包含已软删除的记录）
+    const existing = await db.Administrator.findOne({
+      where: { username },
+      paranoid: false
+    });
     if (existing) {
+      if (existing.deleted_at) {
+        throw new Error(`用户名 ${username} 属于一个已删除的管理员（ID ${existing.id}），请换一个用户名`);
+      }
       throw new Error('用户名已存在');
     }
 
@@ -314,13 +326,22 @@ const updateAdministrator = async (id, data, currentAdminId) => {
 };
 
 /**
- * 删除管理员
+ * 删除管理员（软删除）
+ *
+ * administrators 被 users / equipment_reservations / cage_reservations /
+ * experiment_operations / animal_orders / reagent_orders 通过 audit_by 引用，
+ * 物理删除会被外键约束拒绝。这里改为软删除：
+ * 只写 deleted_at，行保留，历史订单的审核人仍可追溯。
+ *
+ * 副作用：用户名仍被占用，无法用同名新建，createAdministrator 会给出提示。
+ *
  * @param {Number} id - 管理员ID
  * @param {Number} currentAdminId - 当前登录管理员ID
  * @returns {Promise<void>}
  */
 const deleteAdministrator = async (id, currentAdminId) => {
   try {
+    // findByPk 默认已排除软删除记录，因此重复删除会落到"管理员不存在"
     const admin = await db.Administrator.findByPk(id);
     if (!admin) {
       throw new Error('管理员不存在');
@@ -332,12 +353,13 @@ const deleteAdministrator = async (id, currentAdminId) => {
     }
 
     // 不允许删除自己的账号
-    if (id === currentAdminId) {
+    if (Number(id) === Number(currentAdminId)) {
       throw new Error('不允许删除自己的账号');
     }
 
+    // paranoid 模型：destroy 只会更新 deleted_at，不会真正 DELETE
     await admin.destroy();
-    logger.info(`Administrator deleted: id=${id}`);
+    logger.info(`Administrator soft deleted: id=${id}, username=${admin.username}, operator=${currentAdminId}`);
   } catch (err) {
     logger.error(`Delete administrator failed: ${err.message}`);
     throw err;
@@ -569,7 +591,13 @@ const deleteRole = async (id) => {
       throw new Error('不允许删除超级管理员角色');
     }
 
-    // 检查是否有管理员正在使用此角色
+    // 检查是否有「未删除」的管理员正在使用此角色
+    //
+    // 已软删除的管理员不在此列：它们的 role_id 虽然仍是真实外键，
+    // 但它们既不在管理员列表里、也无法登录，属于纯历史记录。
+    // 若把已删除的也算作「使用中」，角色就会永远删不掉——
+    // 而用户又看不到那些账号、无法给它们换角色，形成死锁。
+    // 因此这里只统计未删除的，已删除行的 role_id 在下文置空以解除外键。
     const adminCount = await db.Administrator.count({
       where: { role_id: id },
       transaction
@@ -577,6 +605,14 @@ const deleteRole = async (id) => {
     if (adminCount > 0) {
       throw new Error('该角色正在被使用，无法删除');
     }
+
+    // 解除已删除管理员对该角色的外键引用
+    // 置 NULL 而不是保留：角色即将不存在，保留会直接撞 administrators_ibfk_1。
+    // 已删除的管理员本身及其审核记录都不受影响，只是不再挂在这个角色上。
+    await db.Administrator.update(
+      { role_id: null },
+      { where: { role_id: id }, paranoid: false, transaction }
+    );
 
     // 删除角色权限关联
     await db.RolePermission.destroy({

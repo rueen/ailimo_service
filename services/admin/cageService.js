@@ -466,7 +466,8 @@ const getReservationList = async (params) => {
         {
           model: db.Administrator,
           as: 'auditBy',
-          attributes: ['id', 'username']
+          attributes: ['id', 'username'],
+          paranoid: false
         }
       ],
       offset,
@@ -542,7 +543,8 @@ const getReservationDetail = async (id) => {
         {
           model: db.Administrator,
           as: 'auditBy',
-          attributes: ['id', 'username']
+          attributes: ['id', 'username'],
+          paranoid: false
         }
       ]
     });
@@ -1262,7 +1264,7 @@ const exportReservationList = async (params) => {
         { model: db.CageRoom, as: 'room', attributes: ['id', 'name'], required: false },
         { model: db.CagePurpose, as: 'purpose', attributes: ['id', 'name'] },
         { model: db.Handler, as: 'handler', attributes: ['id', 'name'] },
-        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'] }
+        { model: db.Administrator, as: 'auditBy', attributes: ['id', 'username'], paranoid: false }
       ],
       order: [['created_at', 'DESC']],
     });
