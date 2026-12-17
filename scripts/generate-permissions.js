@@ -19,7 +19,8 @@ const PERMISSION_CONFIG = {
     name: '工作台',
     code: 'dashboard',
     children: [
-      { name: '数据统计', code: 'statistics:overview' },
+      { name: '待办概览', code: 'statistics:overview' },
+      { name: '数据统计', code: 'statistics:user_amount' },
     ]
   },
   

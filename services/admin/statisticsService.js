@@ -6,6 +6,11 @@ const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const moment = require('moment');
 const sequelize = require('../../models').sequelize;
+const { earliestTimeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
+const { toCents, fromCents } = require('../../utils/money');
+
+/** 计入金额的订单状态：待审核/待处理、进行中、已完成 */
+const COUNTED_ORDER_STATUSES = [0, 1, 3];
 
 /**
  * 获取综合统计数据
@@ -397,7 +402,197 @@ const getExperimentOperationDetailedStatistics = async (start_date, end_date) =>
   }
 };
 
+/**
+ * 金额四舍五入到分，再转回元
+ * @param {number|string|null} value
+ * @returns {number}
+ */
+const roundYuan = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return fromCents(toCents(num));
+};
+
+/**
+ * 按用户汇总预约类订单金额（设备预约、实验代操作）
+ * 以最早的预约日期归属区间，整单金额只计一次
+ * @param {Object} Model - Sequelize 模型
+ * @param {Object} params
+ * @param {string} params.table - 物理表名
+ * @param {string} params.alias - 查询别名
+ * @param {string} params.startDate - 开始日期 YYYY-MM-DD
+ * @param {string} params.endDate - 结束日期 YYYY-MM-DD
+ * @returns {Promise<Array<{user_id: number, amount: number}>>}
+ */
+const sumReservationAmountByUser = (Model, { table, alias, startDate, endDate }) => {
+  return Model.findAll({
+    attributes: [
+      'user_id',
+      [sequelize.fn('SUM', sequelize.fn('IFNULL', sequelize.col('amount'), 0)), 'amount']
+    ],
+    where: {
+      status: { [Op.in]: COUNTED_ORDER_STATUSES },
+      [Op.and]: sequelize.literal(earliestTimeSlotDateRangeSql({
+        table,
+        alias,
+        startDate,
+        endDate
+      }))
+    },
+    group: ['user_id'],
+    raw: true
+  });
+};
+
+/**
+ * 按用户汇总动物订购金额，按下单时间计入
+ * @param {string} startDate - 开始日期 YYYY-MM-DD
+ * @param {string} endDate - 结束日期 YYYY-MM-DD
+ * @returns {Promise<Array<{user_id: number, amount: number}>>}
+ */
+const sumAnimalAmountByUser = (startDate, endDate) => {
+  return db.AnimalOrder.findAll({
+    attributes: [
+      'user_id',
+      [sequelize.fn('SUM', sequelize.fn('IFNULL', sequelize.col('amount'), 0)), 'amount']
+    ],
+    where: {
+      status: { [Op.in]: COUNTED_ORDER_STATUSES },
+      created_at: {
+        [Op.gte]: `${startDate} 00:00:00`,
+        [Op.lte]: `${endDate} 23:59:59`
+      }
+    },
+    group: ['user_id'],
+    raw: true
+  });
+};
+
+/**
+ * 按用户汇总设备预约、实验代操作、动物订购金额
+ * @param {Object} params
+ * @param {string} params.start_date - 开始日期 YYYY-MM-DD
+ * @param {string} params.end_date - 结束日期 YYYY-MM-DD
+ * @param {string} [params.user_name] - 用户姓名，模糊匹配
+ * @param {string} [params.user_phone] - 用户手机号，模糊匹配
+ * @param {number|string} [params.page] - 页码
+ * @param {number|string} [params.pageSize] - 每页条数
+ * @returns {Promise<{list: Array, total: number, page: number, pageSize: number}>}
+ */
+const getUserAmountStatistics = async (params = {}) => {
+  try {
+    const {
+      start_date,
+      end_date,
+      user_name,
+      user_phone,
+      page = 1,
+      pageSize = 10
+    } = params;
+
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const size = Math.min(Math.max(parseInt(pageSize, 10) || 10, 1), 100);
+    const nameKeyword = typeof user_name === 'string' ? user_name.trim() : '';
+    const phoneKeyword = typeof user_phone === 'string' ? user_phone.trim() : '';
+
+    const [equipmentRows, experimentRows, animalRows] = await Promise.all([
+      sumReservationAmountByUser(db.EquipmentReservation, {
+        table: 'equipment_reservations',
+        alias: 'EquipmentReservation',
+        startDate: start_date,
+        endDate: end_date
+      }),
+      sumReservationAmountByUser(db.ExperimentOperation, {
+        table: 'experiment_operations',
+        alias: 'ExperimentOperation',
+        startDate: start_date,
+        endDate: end_date
+      }),
+      sumAnimalAmountByUser(start_date, end_date)
+    ]);
+
+    const amountMap = new Map();
+    /**
+     * 把某一类金额写入用户汇总
+     * @param {Array} rows
+     * @param {'equipment_amount'|'experiment_amount'|'animal_amount'} field
+     */
+    const applyRows = (rows, field) => {
+      rows.forEach((row) => {
+        const userId = Number(row.user_id);
+        if (!userId) return;
+        if (!amountMap.has(userId)) {
+          amountMap.set(userId, {
+            equipment_amount: 0,
+            experiment_amount: 0,
+            animal_amount: 0
+          });
+        }
+        amountMap.get(userId)[field] = roundYuan(row.amount);
+      });
+    };
+
+    applyRows(equipmentRows, 'equipment_amount');
+    applyRows(experimentRows, 'experiment_amount');
+    applyRows(animalRows, 'animal_amount');
+
+    const userIds = [...amountMap.keys()];
+    if (userIds.length === 0) {
+      return { list: [], total: 0, page: pageNum, pageSize: size };
+    }
+
+    const userWhere = { id: { [Op.in]: userIds } };
+    if (nameKeyword) {
+      userWhere.name = { [Op.like]: `%${nameKeyword}%` };
+    }
+    if (phoneKeyword) {
+      userWhere.phone = { [Op.like]: `%${phoneKeyword}%` };
+    }
+
+    const users = await db.User.findAll({
+      where: userWhere,
+      attributes: ['id', 'name', 'phone'],
+      raw: true
+    });
+
+    const merged = users.map((user) => {
+      const amounts = amountMap.get(Number(user.id));
+      const equipmentAmount = amounts.equipment_amount;
+      const experimentAmount = amounts.experiment_amount;
+      const animalAmount = amounts.animal_amount;
+      return {
+        user_id: Number(user.id),
+        name: user.name,
+        phone: user.phone,
+        equipment_amount: equipmentAmount,
+        experiment_amount: experimentAmount,
+        animal_amount: animalAmount,
+        total_amount: fromCents(
+          toCents(equipmentAmount) + toCents(experimentAmount) + toCents(animalAmount)
+        )
+      };
+    }).sort((a, b) => {
+      if (b.total_amount !== a.total_amount) {
+        return b.total_amount - a.total_amount;
+      }
+      return a.user_id - b.user_id;
+    });
+
+    const start = (pageNum - 1) * size;
+    return {
+      list: merged.slice(start, start + size),
+      total: merged.length,
+      page: pageNum,
+      pageSize: size
+    };
+  } catch (error) {
+    logger.error('Get user amount statistics failed:', error);
+    throw error;
+  }
+};
+
 module.exports = {
   getOverviewStatistics,
-  getExperimentOperationDetailedStatistics
+  getExperimentOperationDetailedStatistics,
+  getUserAmountStatistics
 };

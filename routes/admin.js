@@ -292,6 +292,7 @@ router.get('/advance-days', adminAuth, configController.getAdvanceDaysConfigs);
 
 // ==================== 数据统计 ====================
 router.get('/statistics/overview', adminAuth, permission('statistics:overview'), statisticsController.getOverviewStatistics);
+router.get('/statistics/user-amounts', adminAuth, permission('statistics:user_amount'), statisticsController.getUserAmountStatistics);
 
 // ==================== 地区管理（公共） ====================
 router.get('/regions', adminAuth, regionController.getRegionList);
