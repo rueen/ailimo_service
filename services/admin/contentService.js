@@ -866,6 +866,13 @@ const deleteAnimalType = async (id) => {
       throw new Error('该动物类型存在关联笼位，无法删除');
     }
 
+    const experimentPriceCount = await db.ExperimentPrice.count({
+      where: { animal_type_id: id }
+    });
+    if (experimentPriceCount > 0) {
+      throw new Error('该动物类型存在实验代操作价格，请先删除价格');
+    }
+
     await type.destroy();
     logger.info(`Animal type deleted: id=${id}`);
   } catch (error) {

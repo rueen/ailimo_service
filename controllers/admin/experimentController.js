@@ -53,8 +53,80 @@ const createOperation = async (req, res, next) => {
  */
 const updateOperation = async (req, res, next) => {
   try {
-    await experimentService.updateOperation(req.params.id, req.body);
+    await experimentService.updateOperation(req.params.id, req.body, req.userId);
     return response.success(res, null, '更新成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 实验代操作报价
+ */
+const quoteOperation = async (req, res, next) => {
+  try {
+    const quote = await experimentService.quoteOperation(req.body);
+    return response.success(res, quote);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 获取订单价格日志
+ */
+const getOperationPriceLogs = async (req, res, next) => {
+  try {
+    const logs = await experimentService.getOperationPriceLogs(req.params.id);
+    return response.success(res, logs);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 获取操作价格列表
+ */
+const getExperimentPriceList = async (req, res, next) => {
+  try {
+    const result = await experimentService.getExperimentPriceList(req.query);
+    return response.paginate(res, result.list, result.total, result.page, result.pageSize);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 新增操作价格
+ */
+const createExperimentPrice = async (req, res, next) => {
+  try {
+    const price = await experimentService.createExperimentPrice(req.body);
+    return response.success(res, price, '创建成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 更新操作价格
+ */
+const updateExperimentPrice = async (req, res, next) => {
+  try {
+    await experimentService.updateExperimentPrice(req.params.id, req.body);
+    return response.success(res, null, '更新成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 删除操作价格
+ */
+const deleteExperimentPrice = async (req, res, next) => {
+  try {
+    await experimentService.deleteExperimentPrice(req.params.id);
+    return response.success(res, null, '删除成功');
   } catch (err) {
     next(err);
   }
@@ -218,18 +290,36 @@ const getTimeSlotList = async (req, res, next) => {
  */
 const createTimeSlot = async (req, res, next) => {
   try {
-    const { startTime, endTime, description, sortOrder } = req.body;
-    
-    // 参数验证
-    if (!startTime || !endTime) {
+    const {
+      start_time,
+      end_time,
+      description,
+      sort_order,
+      status,
+      weekday_charge_type,
+      weekday_fee,
+      weekday_hourly_rate,
+      weekend_charge_type,
+      weekend_fee,
+      weekend_hourly_rate
+    } = req.body;
+
+    if (!start_time || !end_time) {
       return response.badRequest(res, '开始时间和结束时间不能为空');
     }
 
     const timeSlot = await experimentService.createTimeSlot({
-      start_time: startTime,
-      end_time: endTime,
+      start_time,
+      end_time,
       description,
-      sort_order: sortOrder
+      sort_order,
+      status,
+      weekday_charge_type,
+      weekday_fee,
+      weekday_hourly_rate,
+      weekend_charge_type,
+      weekend_fee,
+      weekend_hourly_rate
     });
     return response.success(res, timeSlot, '创建成功');
   } catch (err) {
@@ -289,6 +379,8 @@ module.exports = {
   // 订单管理
   getOperationList,
   getOperationDetail,
+  quoteOperation,
+  getOperationPriceLogs,
   createOperation,
   updateOperation,
   auditOperation,
@@ -309,5 +401,10 @@ module.exports = {
   getTimeSlotOptions,
   createTimeSlot,
   updateTimeSlot,
-  deleteTimeSlot
+  deleteTimeSlot,
+
+  getExperimentPriceList,
+  createExperimentPrice,
+  updateExperimentPrice,
+  deleteExperimentPrice
 };

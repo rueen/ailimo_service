@@ -71,6 +71,11 @@ const pickSnapshot = (order, count) => {
     snapshot[field] = toNumberOrNull(source[field]);
   });
   if (count !== undefined) snapshot[COUNT_FIELD] = count;
+  if (source && ('overtime_calculated' in source || 'overtime_detail' in source)) {
+    snapshot.overtime_calculated = toNumberOrNull(source.overtime_calculated);
+    snapshot.overtime_manual_amount = toNumberOrNull(source.overtime_manual_amount);
+    snapshot.overtime_detail = source.overtime_detail || null;
+  }
   return snapshot;
 };
 
@@ -95,9 +100,28 @@ const readCount = (snapshot) => {
  * 计价数量必须参与比较：金额相同但数量变化（如单价 100×2 变成 50×4）
  * 同样是实质性的定价变更，需要留痕。
  */
+/**
+ * 加班明细签名。只比较会改变金额的字段，避免字段顺序差异造成误报。
+ * @param {Array|null} detail
+ * @returns {String}
+ */
+const overtimeSignature = (detail) => {
+  if (!Array.isArray(detail)) return '';
+  return detail.map((line) => [
+    line.date, line.start, line.end, line.charge_type, line.actual_hours, line.amount
+  ].join(',')).join(';');
+};
+
+const hasOvertime = (snapshot) => snapshot && Object.prototype.hasOwnProperty.call(snapshot, 'overtime_calculated');
+
 const isSameSnapshot = (a, b) => (
   SNAPSHOT_FIELDS.every(field => a[field] === b[field])
   && readCount(a) === readCount(b)
+  && (!hasOvertime(a) && !hasOvertime(b) || (
+    a.overtime_calculated === b.overtime_calculated
+    && a.overtime_manual_amount === b.overtime_manual_amount
+    && overtimeSignature(a.overtime_detail) === overtimeSignature(b.overtime_detail)
+  ))
 );
 
 /**
@@ -107,18 +131,35 @@ const calcDetailText = (s) => {
   if (isBlank(s.unit_price)) return '未定价（询价）';
   const count = readCount(s);
   const qty = count !== undefined && count !== null ? ` × ${count}` : '';
-  return `单价 ${money(s.unit_price)}${qty} = ${money(s.original_amount)}，${discount(s.discount_rate)}，计算金额 ${money(s.calculated_amount)}`;
+  const base = `单价 ${money(s.unit_price)}${qty} = ${money(s.original_amount)}，${discount(s.discount_rate)}，计算金额 ${money(s.calculated_amount)}`;
+  if (!hasOvertime(s)) return base;
+  const overtime = isBlank(s.overtime_calculated) ? '加班费询价' : `加班费 ${money(s.overtime_calculated)}`;
+  return `${base}；${overtime}`;
 };
 
 /**
  * 根据前后快照判断操作类型
  */
 const resolveAction = (before, after) => {
-  if (before.manual_amount !== after.manual_amount) {
-    return isBlank(after.manual_amount) ? ACTION.CLEAR_ADJUST : ACTION.ADJUST;
-  }
-  return ACTION.RECALCULATE;
+  const manualChanged = before.manual_amount !== after.manual_amount
+    || before.overtime_manual_amount !== after.overtime_manual_amount;
+  if (!manualChanged) return ACTION.RECALCULATE;
+  const hadManual = !isBlank(before.manual_amount) || !isBlank(before.overtime_manual_amount);
+  const hasManual = !isBlank(after.manual_amount) || !isBlank(after.overtime_manual_amount);
+  if (hadManual && !hasManual) return ACTION.CLEAR_ADJUST;
+  return ACTION.ADJUST;
 };
+
+/**
+ * 一侧费用在调整前、后的实际金额。
+ * 手工金额为空时，实际金额是计算金额，不能把空的手工栏记成「无」。
+ * @param {Number|null} manualAmount
+ * @param {Number|null} calculatedAmount
+ * @returns {Number|null}
+ */
+const effectiveFee = (manualAmount, calculatedAmount) => (
+  isBlank(manualAmount) ? calculatedAmount : manualAmount
+);
 
 /**
  * 生成变更说明
@@ -129,24 +170,52 @@ const buildDescription = (action, before, after, reasonChange) => {
   }
   if (action === ACTION.CREATE) {
     let text = `下单定价：${calcDetailText(after)}`;
-    if (!isBlank(after.manual_amount)) text += `；调整金额 ${money(after.manual_amount)}`;
+    if (hasOvertime(after)) {
+      if (!isBlank(after.manual_amount)) text += `；操作费调整 ${money(after.manual_amount)}`;
+      if (!isBlank(after.overtime_manual_amount)) text += `；加班费调整 ${money(after.overtime_manual_amount)}`;
+    } else if (!isBlank(after.manual_amount)) {
+      text += `；调整金额 ${money(after.manual_amount)}`;
+    }
     return `${text}；订单金额 ${money(after.amount)}`;
   }
 
   const parts = [];
+  const overtimeOrder = hasOvertime(before) || hasOvertime(after);
   if (action === ACTION.ADJUST) {
-    parts.push(`调整金额 ${money(before.manual_amount)} → ${money(after.manual_amount)}`);
+    if (overtimeOrder) {
+      if (before.manual_amount !== after.manual_amount) {
+        parts.push(`操作费调整 ${money(effectiveFee(before.manual_amount, before.calculated_amount))} → ${money(effectiveFee(after.manual_amount, after.calculated_amount))}`);
+      }
+      if (before.overtime_manual_amount !== after.overtime_manual_amount) {
+        parts.push(`加班费调整 ${money(effectiveFee(before.overtime_manual_amount, before.overtime_calculated))} → ${money(effectiveFee(after.overtime_manual_amount, after.overtime_calculated))}`);
+      }
+    } else {
+      parts.push(`调整金额 ${money(before.manual_amount)} → ${money(after.manual_amount)}`);
+    }
   } else if (action === ACTION.CLEAR_ADJUST) {
-    parts.push(`取消调整金额 ${money(before.manual_amount)}，恢复为计算金额`);
+    if (overtimeOrder) {
+      if (!isBlank(before.manual_amount)) {
+        parts.push(`取消操作费调整 ${money(before.manual_amount)}，恢复为计算金额`);
+      }
+      if (!isBlank(before.overtime_manual_amount)) {
+        parts.push(`取消加班费调整 ${money(before.overtime_manual_amount)}，恢复为计算加班费`);
+      }
+    } else {
+      parts.push(`取消调整金额 ${money(before.manual_amount)}，恢复为计算金额`);
+    }
   }
-  if (before.calculated_amount !== after.calculated_amount
+  const operationDetailChanged = before.calculated_amount !== after.calculated_amount
     || before.unit_price !== after.unit_price
     || before.discount_rate !== after.discount_rate
-    || readCount(before) !== readCount(after)) {
+    || readCount(before) !== readCount(after);
+  if (operationDetailChanged) {
     parts.push(`重新计算：${calcDetailText(before)} → ${calcDetailText(after)}`);
+  } else if (overtimeOrder && before.overtime_calculated !== after.overtime_calculated) {
+    parts.push(`加班费 ${money(before.overtime_calculated)} → ${money(after.overtime_calculated)}`);
   }
   parts.push(`订单金额 ${money(before.amount)} → ${money(after.amount)}`);
-  if (reasonChange) {
+  // 实验代操作的说明由时间线单独展示，避免和正文里的「调价说明」重复
+  if (reasonChange && !overtimeOrder) {
     parts.push(`调价说明 ${reasonChange.from || '无'} → ${reasonChange.to || '无'}`);
   }
   return parts.join('；');

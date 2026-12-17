@@ -16,6 +16,7 @@ const animalOrderController = require('../controllers/admin/animalOrderControlle
 const reagentOrderController = require('../controllers/admin/reagentOrderController');
 const contentController = require('../controllers/admin/contentController');
 const configController = require('../controllers/admin/configController');
+const holidayController = require('../controllers/admin/holidayController');
 const statisticsController = require('../controllers/admin/statisticsController');
 const regionController = require('../controllers/common/regionController');
 
@@ -139,8 +140,10 @@ router.delete('/cage-purposes/:id', adminAuth, permission('cage_purpose:delete')
 // ==================== 实验代操作 ====================
 // 实验操作订单
 router.get('/experiment-operations/export', adminAuth, permission('experiment_operation:list'), experimentController.exportOperationList);
+router.post('/experiment-operations/quote', adminAuth, permission(['experiment_operation:create', 'experiment_operation:update']), experimentController.quoteOperation);
 router.get('/experiment-operations', adminAuth, permission('experiment_operation:list'), experimentController.getOperationList);
 router.get('/experiment-operations/statistics', adminAuth, permission('experiment_operation:statistics'), statisticsController.getExperimentOperationStatistics);
+router.get('/experiment-operations/:id/price-logs', adminAuth, permission('experiment_operation:detail'), experimentController.getOperationPriceLogs);
 router.get('/experiment-operations/:id', adminAuth, permission('experiment_operation:detail'), experimentController.getOperationDetail);
 router.post('/experiment-operations', adminAuth, permission('experiment_operation:create'), experimentController.createOperation);
 router.put('/experiment-operations/:id', adminAuth, permission('experiment_operation:update'), experimentController.updateOperation);
@@ -162,6 +165,12 @@ router.get('/experiment-time-slots/options', adminAuth, experimentController.get
 router.post('/experiment-time-slots', adminAuth, permission('experiment_time_slot:create'), experimentController.createTimeSlot);
 router.put('/experiment-time-slots/:id', adminAuth, permission('experiment_time_slot:update'), experimentController.updateTimeSlot);
 router.delete('/experiment-time-slots/:id', adminAuth, permission('experiment_time_slot:delete'), experimentController.deleteTimeSlot);
+
+// 实验代操作价格
+router.get('/experiment-prices', adminAuth, permission('experiment_price:list'), experimentController.getExperimentPriceList);
+router.post('/experiment-prices', adminAuth, permission('experiment_price:create'), experimentController.createExperimentPrice);
+router.put('/experiment-prices/:id', adminAuth, permission('experiment_price:update'), experimentController.updateExperimentPrice);
+router.delete('/experiment-prices/:id', adminAuth, permission('experiment_price:delete'), experimentController.deleteExperimentPrice);
 
 // ==================== 动物订购 ====================
 // 动物订单
@@ -275,6 +284,10 @@ router.delete('/other-services/:id', adminAuth, permission('other_service:delete
 router.get('/system-configs', adminAuth, configController.getAllConfigs);
 router.get('/system-configs/:key', adminAuth, configController.getConfig);
 router.put('/system-configs/:key', adminAuth, permission('system_config:update'), configController.updateConfig);
+
+// 节假日
+router.get('/holidays', adminAuth, permission('holiday:list'), holidayController.getMonthHolidays);
+router.put('/holidays', adminAuth, permission('holiday:update'), holidayController.saveHoliday);
 router.get('/advance-days', adminAuth, configController.getAdvanceDaysConfigs);
 
 // ==================== 数据统计 ====================

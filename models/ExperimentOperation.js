@@ -42,6 +42,66 @@ module.exports = (sequelize) => {
       allowNull: false,
       comment: '动物数量'
     },
+    unit_price: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '单价快照，NULL 表示下单时未定价'
+    },
+    billable_quantity: {
+      type: DataTypes.INTEGER.UNSIGNED,
+      allowNull: true,
+      comment: '计费数量 = max(动物数量, 最低计费数量)'
+    },
+    original_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '原价 = 单价 × 计费数量'
+    },
+    discount_rate: {
+      type: DataTypes.DECIMAL(5, 2),
+      allowNull: true,
+      comment: '折扣快照（%），100 表示无折扣'
+    },
+    calculated_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '折后操作费'
+    },
+    manual_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '操作费调整金额，NULL 表示未调整'
+    },
+    price_remark: {
+      type: DataTypes.STRING(200),
+      allowNull: true,
+      comment: '操作费调价说明'
+    },
+    overtime_detail: {
+      type: DataTypes.JSON,
+      allowNull: true,
+      comment: '加班费逐段快照'
+    },
+    overtime_calculated: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '加班费计算金额，NULL 表示询价'
+    },
+    overtime_manual_amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '加班费调整金额，NULL 表示未调整'
+    },
+    overtime_remark: {
+      type: DataTypes.STRING(200),
+      allowNull: true,
+      comment: '加班费调整说明'
+    },
+    amount: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '最终金额 = 操作费最终值 + 加班费最终值'
+    },
     user_id: {
       type: DataTypes.INTEGER.UNSIGNED,
       allowNull: false,

@@ -5,6 +5,108 @@ const db = require('../../models');
 const logger = require('../../config/logger');
 const { Op } = require('sequelize');
 const { timeSlotOnDateSql, timeSlotDateRangeSql } = require('../../utils/timeSlotQuery');
+const { parseAmount } = require('../../utils/money');
+const pricingService = require('../common/pricingService');
+const priceLogService = require('../common/priceLogService');
+
+/**
+ * 去掉空白，空字符串视为未填写
+ * @param {*} value
+ * @param {Number} max
+ * @returns {String|null}
+ */
+const normalizeText = (value, max = 200) => {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  return text ? text.slice(0, max) : null;
+};
+
+/**
+ * 动物数量必须是 1-99999 的整数
+ * @param {*} value
+ * @returns {Number}
+ */
+const parseQuantity = (value) => {
+  const count = Number(value);
+  if (!Number.isInteger(count) || count < 1 || count > 99999) {
+    throw new Error('动物数量必须是 1-99999 的整数');
+  }
+  return count;
+};
+
+/**
+ * 时间段数组是否相同（忽略顺序）
+ * @param {Array} left
+ * @param {Array} right
+ * @returns {Boolean}
+ */
+const sameSlots = (left, right) => {
+  const normalize = (slots) => (Array.isArray(slots) ? slots : [])
+    .map((item) => String(item).trim())
+    .filter(Boolean)
+    .sort();
+  const a = normalize(left);
+  const b = normalize(right);
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+};
+
+/**
+ * 把操作费说明和加班费说明合成一条日志原因
+ * @param {String|null} priceRemark
+ * @param {String|null} overtimeRemark
+ * @returns {String|null}
+ */
+const combinePriceReason = (priceRemark, overtimeRemark) => {
+  const parts = [];
+  if (priceRemark) parts.push(`操作费：${priceRemark}`);
+  if (overtimeRemark) parts.push(`加班费：${overtimeRemark}`);
+  return parts.length ? parts.join('；') : null;
+};
+
+/**
+ * 规范化时间段一侧的加班标准。未用到的金额清空，必填项为空则报错。
+ * @param {Number} type
+ * @param {*} fee
+ * @param {*} rate
+ * @param {String} label
+ * @returns {{ chargeType: Number, fee: Number|null, rate: Number|null }}
+ */
+const normalizeChargeSide = (type, fee, rate, label) => {
+  const chargeType = Number(type) || pricingService.CHARGE_NONE;
+  if (![
+    pricingService.CHARGE_NONE,
+    pricingService.CHARGE_PER_TIME,
+    pricingService.CHARGE_HOURLY,
+    pricingService.CHARGE_BOTH
+  ].includes(chargeType)) {
+    throw new Error(`${label}计费方式不正确`);
+  }
+  const needFee = chargeType === pricingService.CHARGE_PER_TIME || chargeType === pricingService.CHARGE_BOTH;
+  const needRate = chargeType === pricingService.CHARGE_HOURLY || chargeType === pricingService.CHARGE_BOTH;
+  const parsedFee = needFee ? parseAmount(fee, `${label}每次金额`) : null;
+  const parsedRate = needRate ? parseAmount(rate, `${label}小时单价`) : null;
+  if (needFee && parsedFee === null) throw new Error(`请填写${label}每次金额`);
+  if (needRate && parsedRate === null) throw new Error(`请填写${label}小时单价`);
+  return { chargeType, fee: parsedFee, rate: parsedRate };
+};
+
+/**
+ * 从请求中取出时间段加班字段
+ * @param {Object} data
+ * @returns {Object}
+ */
+const buildSlotChargeFields = (data) => {
+  const weekday = normalizeChargeSide(data.weekday_charge_type, data.weekday_fee, data.weekday_hourly_rate, '工作日');
+  const weekend = normalizeChargeSide(data.weekend_charge_type, data.weekend_fee, data.weekend_hourly_rate, '周末');
+  return {
+    weekday_charge_type: weekday.chargeType,
+    weekday_fee: weekday.fee,
+    weekday_hourly_rate: weekday.rate,
+    weekend_charge_type: weekend.chargeType,
+    weekend_fee: weekend.fee,
+    weekend_hourly_rate: weekend.rate
+  };
+};
 
 // ==================== 实验操作订单管理 ====================
 
@@ -178,42 +280,73 @@ const getOperationDetail = async (id) => {
  */
 const createOperation = async (data, adminId = null) => {
   const transaction = await db.sequelize.transaction();
-  
+
   try {
-    // 检查操作内容是否存在
-    const operationContent = await db.OperationContent.findByPk(data.operation_content_id);
-    if (!operationContent) {
-      throw new Error('操作内容不存在');
+    const input = data || {};
+    const manualAmount = parseAmount(input.manual_amount, '操作费调整金额');
+    const overtimeManualAmount = parseAmount(input.overtime_manual_amount, '加班费调整金额');
+    const priceRemark = manualAmount === null ? null : normalizeText(input.price_remark);
+    const overtimeRemark = overtimeManualAmount === null ? null : normalizeText(input.overtime_remark);
+    if (manualAmount !== null && !priceRemark) {
+      throw new Error('填写操作费调整金额时必须填写调价说明');
+    }
+    if (overtimeManualAmount !== null && !overtimeRemark) {
+      throw new Error('填写加班费调整金额时必须填写调整说明');
+    }
+    if (!input.user_id) throw new Error('请选择用户');
+    if (!Array.isArray(input.time_slots) || input.time_slots.length === 0) {
+      throw new Error('请选择预约时间段');
     }
 
-    // 检查动物类型是否存在
-    const animalType = await db.AnimalType.findByPk(data.animal_type_id);
-    if (!animalType) {
-      throw new Error('动物类型不存在');
-    }
+    const operationContent = await db.OperationContent.findByPk(input.operation_content_id, { transaction });
+    if (!operationContent) throw new Error('操作内容不存在');
+    const animalType = await db.AnimalType.findByPk(input.animal_type_id, { transaction });
+    if (!animalType) throw new Error('动物类型不存在');
+    const user = await db.User.findByPk(input.user_id, { transaction });
+    if (!user) throw new Error('用户不存在');
 
-    // 检查用户是否存在
-    const user = await db.User.findByPk(data.user_id);
-    if (!user) {
-      throw new Error('用户不存在');
-    }
+    const quantity = parseQuantity(input.quantity);
+    const quote = await pricingService.quoteExperiment({
+      operationContentId: input.operation_content_id,
+      animalTypeId: input.animal_type_id,
+      quantity,
+      userId: input.user_id,
+      timeSlots: input.time_slots,
+      transaction
+    });
 
-    // 生成订单号
     const { generateOrderSn, ORDER_PREFIX } = require('../../utils/orderSn');
     const { ORDER_SOURCE } = require('../../utils/constants');
     const orderSn = await generateOrderSn(ORDER_PREFIX.EXPERIMENT, transaction);
 
-    // 设置订单字段
-    data.order_sn = orderSn;
-    data.status = 0; // 待审核
-    data.source = adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER;
-    data.created_by_admin_id = adminId || null;
+    const operation = await db.ExperimentOperation.create({
+      operation_content_id: input.operation_content_id,
+      animal_type_id: input.animal_type_id,
+      quantity,
+      user_id: input.user_id,
+      time_slots: input.time_slots,
+      remark: normalizeText(input.remark, 500),
+      ...pricingService.buildExperimentSnapshot(quote, manualAmount, overtimeManualAmount),
+      price_remark: priceRemark,
+      overtime_remark: overtimeRemark,
+      order_sn: orderSn,
+      status: 0,
+      source: adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER,
+      created_by_admin_id: adminId || null
+    }, { transaction });
 
-    const operation = await db.ExperimentOperation.create(data, { transaction });
-    
+    await priceLogService.recordCreate({
+      orderType: priceLogService.ORDER_TYPE.EXPERIMENT,
+      order: operation,
+      count: operation.billable_quantity,
+      reason: combinePriceReason(operation.price_remark, operation.overtime_remark),
+      operatorType: adminId ? priceLogService.OPERATOR_TYPE.ADMIN : priceLogService.OPERATOR_TYPE.USER,
+      operatorId: adminId || input.user_id,
+      transaction
+    });
+
     await transaction.commit();
-    logger.info(`Experiment operation created: id=${operation.id}, sn=${orderSn}, source=${data.source}`);
-    
+    logger.info(`Experiment operation created: id=${operation.id}, sn=${orderSn}, amount=${operation.amount}`);
     return operation;
   } catch (error) {
     await transaction.rollback();
@@ -228,36 +361,133 @@ const createOperation = async (data, adminId = null) => {
  * @param {Object} data - 更新数据
  * @returns {Promise<void>}
  */
-const updateOperation = async (id, data) => {
+const updateOperation = async (id, data, adminId = null) => {
+  const transaction = await db.sequelize.transaction();
+
   try {
-    const operation = await db.ExperimentOperation.findByPk(id);
-    if (!operation) {
-      throw new Error('订单不存在');
+    const operation = await db.ExperimentOperation.findByPk(id, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
+    if (!operation) throw new Error('订单不存在');
+    const beforePrice = priceLogService.pickSnapshot(operation, operation.billable_quantity);
+
+    const input = data || {};
+    const operationContentId = input.operation_content_id || operation.operation_content_id;
+    const animalTypeId = input.animal_type_id || operation.animal_type_id;
+    const quantity = 'quantity' in input ? parseQuantity(input.quantity) : operation.quantity;
+    const userId = input.user_id || operation.user_id;
+    const timeSlots = 'time_slots' in input ? input.time_slots : operation.time_slots;
+    if (!Array.isArray(timeSlots) || timeSlots.length === 0) {
+      throw new Error('请选择预约时间段');
     }
 
-    // if (operation.status !== 0) {
-    //   throw new Error('只有待审核的订单才能修改');
-    // }
-
-    // 如果修改了操作内容，检查是否存在
-    if (data.operation_content_id) {
-      const operationContent = await db.OperationContent.findByPk(data.operation_content_id);
-      if (!operationContent) {
-        throw new Error('操作内容不存在');
-      }
+    const operationContent = await db.OperationContent.findByPk(operationContentId, { transaction });
+    if (!operationContent) throw new Error('操作内容不存在');
+    const animalType = await db.AnimalType.findByPk(animalTypeId, { transaction });
+    if (!animalType) throw new Error('动物类型不存在');
+    if (input.user_id) {
+      const user = await db.User.findByPk(userId, { transaction });
+      if (!user) throw new Error('用户不存在');
     }
 
-    // 如果修改了动物类型，检查是否存在
-    if (data.animal_type_id) {
-      const animalType = await db.AnimalType.findByPk(data.animal_type_id);
-      if (!animalType) {
-        throw new Error('动物类型不存在');
-      }
+    const factorsChanged = Number(operationContentId) !== Number(operation.operation_content_id)
+      || Number(animalTypeId) !== Number(operation.animal_type_id)
+      || Number(quantity) !== Number(operation.quantity)
+      || Number(userId) !== Number(operation.user_id);
+    const slotsChanged = !sameSlots(operation.time_slots, timeSlots);
+
+    const manualAmount = 'manual_amount' in input
+      ? parseAmount(input.manual_amount, '操作费调整金额')
+      : operation.manual_amount;
+    const overtimeManualAmount = 'overtime_manual_amount' in input
+      ? parseAmount(input.overtime_manual_amount, '加班费调整金额')
+      : operation.overtime_manual_amount;
+    const beforeReason = combinePriceReason(operation.price_remark, operation.overtime_remark);
+    const priceRemark = manualAmount === null
+      ? null
+      : normalizeText('price_remark' in input ? input.price_remark : operation.price_remark);
+    const overtimeRemark = overtimeManualAmount === null
+      ? null
+      : normalizeText('overtime_remark' in input ? input.overtime_remark : operation.overtime_remark);
+    if (manualAmount !== null && !priceRemark) {
+      throw new Error('有操作费调整金额时必须填写调价说明');
+    }
+    if (overtimeManualAmount !== null && !overtimeRemark) {
+      throw new Error('有加班费调整金额时必须填写调整说明');
     }
 
-    await operation.update(data);
-    logger.info(`Experiment operation updated: id=${id}`);
+    const operationQuote = factorsChanged
+      ? await pricingService.quoteExperiment({
+        operationContentId,
+        animalTypeId,
+        quantity,
+        userId,
+        timeSlots: [],
+        transaction
+      })
+      : {
+        unit_price: operation.unit_price,
+        billable_quantity: operation.billable_quantity,
+        original_amount: operation.original_amount,
+        discount_rate: operation.discount_rate,
+        calculated_amount: operation.calculated_amount
+      };
+
+    let overtimeQuote;
+    if (slotsChanged) {
+      const quoted = await pricingService.quoteExperiment({
+        operationContentId,
+        animalTypeId,
+        quantity,
+        userId,
+        timeSlots,
+        transaction
+      });
+      overtimeQuote = quoted;
+    } else if (!operation.overtime_detail) {
+      overtimeQuote = {
+        overtime_detail: null,
+        overtime_calculated: operation.overtime_calculated
+      };
+    } else {
+      overtimeQuote = pricingService.applyOvertimeHours(operation.overtime_detail, input.overtime_hours);
+    }
+
+    const snapshot = pricingService.buildExperimentSnapshot({
+      ...operationQuote,
+      overtime_detail: overtimeQuote.overtime_detail,
+      overtime_calculated: overtimeQuote.overtime_calculated
+    }, manualAmount, overtimeManualAmount);
+
+    await operation.update({
+      operation_content_id: operationContentId,
+      animal_type_id: animalTypeId,
+      quantity,
+      user_id: userId,
+      time_slots: timeSlots,
+      remark: 'remark' in input ? normalizeText(input.remark, 500) : operation.remark,
+      ...snapshot,
+      price_remark: priceRemark,
+      overtime_remark: overtimeRemark
+    }, { transaction });
+
+    await priceLogService.recordChange({
+      orderType: priceLogService.ORDER_TYPE.EXPERIMENT,
+      order: operation,
+      before: beforePrice,
+      beforeReason,
+      count: operation.billable_quantity,
+      reason: combinePriceReason(operation.price_remark, operation.overtime_remark),
+      operatorType: priceLogService.OPERATOR_TYPE.ADMIN,
+      operatorId: adminId,
+      transaction
+    });
+
+    await transaction.commit();
+    logger.info(`Experiment operation updated: id=${id}, amount=${operation.amount}`);
   } catch (error) {
+    await transaction.rollback();
     logger.error(`Update experiment operation failed: id=${id}`, error);
     throw error;
   }
@@ -537,6 +767,13 @@ const deleteOperationContent = async (id) => {
       throw new Error('该操作内容存在关联订单，无法删除');
     }
 
+    const priceCount = await db.ExperimentPrice.count({
+      where: { operation_content_id: id }
+    });
+    if (priceCount > 0) {
+      throw new Error('该操作内容存在价格，请先删除价格');
+    }
+
     await content.destroy();
     logger.info(`Operation content deleted: id=${id}`);
   } catch (error) {
@@ -617,7 +854,14 @@ const createTimeSlot = async (data) => {
       throw new Error('该时间段已存在');
     }
 
-    const timeSlot = await db.ExperimentTimeSlot.create(data);
+    const timeSlot = await db.ExperimentTimeSlot.create({
+      start_time: data.start_time,
+      end_time: data.end_time,
+      description: data.description,
+      status: data.status,
+      sort_order: data.sort_order,
+      ...buildSlotChargeFields(data)
+    });
     logger.info(`Experiment time slot created: id=${timeSlot.id}`);
     
     // 添加 display_time 字段
@@ -661,7 +905,21 @@ const updateTimeSlot = async (id, data) => {
       }
     }
 
-    await timeSlot.update(data);
+    const updates = {};
+    ['start_time', 'end_time', 'description', 'status', 'sort_order'].forEach((field) => {
+      if (field in data) updates[field] = data[field];
+    });
+    if ('weekday_charge_type' in data || 'weekend_charge_type' in data) {
+      Object.assign(updates, buildSlotChargeFields({
+        weekday_charge_type: 'weekday_charge_type' in data ? data.weekday_charge_type : timeSlot.weekday_charge_type,
+        weekday_fee: 'weekday_fee' in data ? data.weekday_fee : timeSlot.weekday_fee,
+        weekday_hourly_rate: 'weekday_hourly_rate' in data ? data.weekday_hourly_rate : timeSlot.weekday_hourly_rate,
+        weekend_charge_type: 'weekend_charge_type' in data ? data.weekend_charge_type : timeSlot.weekend_charge_type,
+        weekend_fee: 'weekend_fee' in data ? data.weekend_fee : timeSlot.weekend_fee,
+        weekend_hourly_rate: 'weekend_hourly_rate' in data ? data.weekend_hourly_rate : timeSlot.weekend_hourly_rate
+      }));
+    }
+    await timeSlot.update(updates);
     logger.info(`Experiment time slot updated: id=${id}`);
     
     // 重新加载数据以获取更新后的值
@@ -805,10 +1063,212 @@ const exportOperationList = async (params) => {
   }
 };
 
+/**
+ * 实验代操作报价。编辑已有订单时，未改动的部分沿用订单快照。
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const quoteOperation = async (data) => {
+  const input = data || {};
+  if (!input.order_id) {
+    return pricingService.quoteExperiment({
+      operationContentId: input.operation_content_id,
+      animalTypeId: input.animal_type_id,
+      quantity: input.quantity ? parseQuantity(input.quantity) : 0,
+      userId: input.user_id || null,
+      timeSlots: input.time_slots || []
+    });
+  }
+
+  const operation = await db.ExperimentOperation.findByPk(input.order_id);
+  if (!operation) throw new Error('订单不存在');
+  const operationContentId = input.operation_content_id || operation.operation_content_id;
+  const animalTypeId = input.animal_type_id || operation.animal_type_id;
+  const quantity = 'quantity' in input && input.quantity !== '' && input.quantity !== null
+    ? parseQuantity(input.quantity)
+    : operation.quantity;
+  const userId = input.user_id || operation.user_id;
+  const timeSlots = input.time_slots || operation.time_slots;
+  const factorsChanged = Number(operationContentId) !== Number(operation.operation_content_id)
+    || Number(animalTypeId) !== Number(operation.animal_type_id)
+    || Number(quantity) !== Number(operation.quantity)
+    || Number(userId) !== Number(operation.user_id);
+  const slotsChanged = !sameSlots(operation.time_slots, timeSlots);
+
+  const fresh = await pricingService.quoteExperiment({
+    operationContentId,
+    animalTypeId,
+    quantity,
+    userId,
+    timeSlots: slotsChanged ? timeSlots : []
+  });
+  const operationPart = factorsChanged ? fresh : {
+    priced: operation.unit_price !== null && operation.unit_price !== undefined,
+    unit_price: operation.unit_price,
+    quantity: operation.quantity,
+    billable_quantity: operation.billable_quantity,
+    original_amount: operation.original_amount,
+    discount_rate: operation.discount_rate,
+    calculated_amount: operation.calculated_amount,
+    hint: operation.unit_price === null || operation.unit_price === undefined ? '未设置单价（询价）' : null
+  };
+  const overtimePart = slotsChanged
+    ? fresh
+    : (
+      operation.overtime_detail
+        ? pricingService.applyOvertimeHours(operation.overtime_detail, input.overtime_hours)
+        : {
+          overtime_priced: operation.overtime_calculated !== null && operation.overtime_calculated !== undefined,
+          overtime_detail: operation.overtime_detail,
+          overtime_calculated: operation.overtime_calculated,
+          overtime_hint: null
+        }
+    );
+
+  const manualAmount = parseAmount(input.manual_amount, '操作费调整金额');
+  const overtimeManualAmount = parseAmount(input.overtime_manual_amount, '加班费调整金额');
+  const snapshot = pricingService.buildExperimentSnapshot({
+    ...operationPart,
+    overtime_detail: overtimePart.overtime_detail,
+    overtime_calculated: overtimePart.overtime_calculated
+  }, manualAmount, overtimeManualAmount);
+
+  return {
+    ...operationPart,
+    price_note: factorsChanged ? fresh.price_note : null,
+    unit_label: factorsChanged ? fresh.unit_label : null,
+    overtime_priced: overtimePart.overtime_priced,
+    overtime_detail: overtimePart.overtime_detail,
+    overtime_calculated: overtimePart.overtime_calculated,
+    overtime_hint: overtimePart.overtime_hint,
+    ...snapshot,
+    factors_changed: factorsChanged,
+    slots_changed: slotsChanged
+  };
+};
+
+/**
+ * 获取订单价格日志
+ * @param {Number} id
+ * @returns {Promise<Array>}
+ */
+const getOperationPriceLogs = async (id) => {
+  const exists = await db.ExperimentOperation.count({ where: { id } });
+  if (!exists) throw new Error('订单不存在');
+  return priceLogService.getOrderLogs(priceLogService.ORDER_TYPE.EXPERIMENT, id);
+};
+
+/**
+ * 获取操作价格列表
+ * @param {Object} params
+ * @returns {Promise<Object>}
+ */
+const getExperimentPriceList = async (params) => {
+  const { page = 1, pageSize = 10, operation_content_id, animal_type_id } = params || {};
+  const where = {};
+  if (operation_content_id) where.operation_content_id = operation_content_id;
+  if (animal_type_id) where.animal_type_id = animal_type_id;
+  const offset = (page - 1) * pageSize;
+  const { count, rows } = await db.ExperimentPrice.findAndCountAll({
+    where,
+    include: [
+      { model: db.OperationContent, as: 'operation_content', attributes: ['id', 'name'] },
+      { model: db.AnimalType, as: 'animal_type', attributes: ['id', 'name'] }
+    ],
+    offset,
+    limit: parseInt(pageSize, 10),
+    order: [['id', 'DESC']]
+  });
+  return { list: rows, total: count, page: parseInt(page, 10), pageSize: parseInt(pageSize, 10) };
+};
+
+/**
+ * 组装操作价格写入字段
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const buildExperimentPricePayload = async (data) => {
+  const content = await db.OperationContent.findByPk(data.operation_content_id);
+  if (!content) throw new Error('操作内容不存在');
+  const animalType = await db.AnimalType.findByPk(data.animal_type_id);
+  if (!animalType) throw new Error('动物类型不存在');
+  let minQuantity = null;
+  if (data.min_quantity !== null && data.min_quantity !== undefined && data.min_quantity !== '') {
+    const count = Number(data.min_quantity);
+    if (!Number.isInteger(count) || count < 1 || count > 99999) {
+      throw new Error('最低计费数量必须是 1-99999 的整数');
+    }
+    minQuantity = count;
+  }
+  return {
+    operation_content_id: content.id,
+    animal_type_id: animalType.id,
+    price: parseAmount(data.price, '单价'),
+    min_quantity: minQuantity,
+    unit_label: normalizeText(data.unit_label, 20),
+    price_note: normalizeText(data.price_note, 200)
+  };
+};
+
+/**
+ * 新增操作价格
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const createExperimentPrice = async (data) => {
+  const payload = await buildExperimentPricePayload(data);
+  const existing = await db.ExperimentPrice.findOne({
+    where: {
+      operation_content_id: payload.operation_content_id,
+      animal_type_id: payload.animal_type_id
+    }
+  });
+  if (existing) throw new Error('该操作内容和动物类型的价格已存在');
+  const price = await db.ExperimentPrice.create(payload);
+  logger.info(`Experiment price created: id=${price.id}`);
+  return price;
+};
+
+/**
+ * 更新操作价格
+ * @param {Number} id
+ * @param {Object} data
+ * @returns {Promise<void>}
+ */
+const updateExperimentPrice = async (id, data) => {
+  const price = await db.ExperimentPrice.findByPk(id);
+  if (!price) throw new Error('价格不存在');
+  const payload = await buildExperimentPricePayload(data);
+  const existing = await db.ExperimentPrice.findOne({
+    where: {
+      operation_content_id: payload.operation_content_id,
+      animal_type_id: payload.animal_type_id,
+      id: { [Op.ne]: id }
+    }
+  });
+  if (existing) throw new Error('该操作内容和动物类型的价格已存在');
+  await price.update(payload);
+  logger.info(`Experiment price updated: id=${id}`);
+};
+
+/**
+ * 删除操作价格。已有订单快照不受影响。
+ * @param {Number} id
+ * @returns {Promise<void>}
+ */
+const deleteExperimentPrice = async (id) => {
+  const price = await db.ExperimentPrice.findByPk(id);
+  if (!price) throw new Error('价格不存在');
+  await price.destroy();
+  logger.info(`Experiment price deleted: id=${id}`);
+};
+
 module.exports = {
   // 订单管理
   getOperationList,
   getOperationDetail,
+  quoteOperation,
+  getOperationPriceLogs,
   createOperation,
   updateOperation,
   auditOperation,
@@ -829,5 +1289,10 @@ module.exports = {
   getTimeSlotOptions,
   createTimeSlot,
   updateTimeSlot,
-  deleteTimeSlot
+  deleteTimeSlot,
+
+  getExperimentPriceList,
+  createExperimentPrice,
+  updateExperimentPrice,
+  deleteExperimentPrice
 };

@@ -14,7 +14,8 @@ const { NO_DISCOUNT } = require('../common/pricingService');
  */
 const DISCOUNT_FIELDS = {
   equipment_discount: { label: '设备预约折扣', business: 'equipment' },
-  animal_discount: { label: '动物订购折扣', business: 'animal' }
+  animal_discount: { label: '动物订购折扣', business: 'animal' },
+  experiment_discount: { label: '实验代操作折扣', business: 'experiment' }
 };
 
 /**

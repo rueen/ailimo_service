@@ -363,14 +363,46 @@ const createExperimentOperation = async (userId, data) => {
     const { ORDER_SOURCE } = require('../../utils/constants');
     const orderSn = await generateOrderSn(ORDER_PREFIX.EXPERIMENT, transaction);
 
+    const quantity = Number(data.quantity);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99999) {
+      throw new Error('动物数量必须是 1-99999 的整数');
+    }
+    if (!Array.isArray(data.time_slots) || data.time_slots.length === 0) {
+      throw new Error('请选择预约时间段');
+    }
+    const pricingService = require('../common/pricingService');
+    const priceLogService = require('../common/priceLogService');
+    const quote = await pricingService.quoteExperiment({
+      operationContentId: data.operation_content_id,
+      animalTypeId: data.animal_type_id,
+      quantity,
+      userId,
+      timeSlots: data.time_slots,
+      transaction
+    });
+
     const operation = await db.ExperimentOperation.create({
-      ...data,
+      operation_content_id: data.operation_content_id,
+      animal_type_id: data.animal_type_id,
+      quantity,
+      time_slots: data.time_slots,
+      remark: data.remark,
       user_id: userId,
       order_sn: orderSn,
-      status: 0, // 待审核
+      status: 0,
       source: ORDER_SOURCE.USER,
-      created_by_admin_id: null
+      created_by_admin_id: null,
+      ...pricingService.buildExperimentSnapshot(quote)
     }, { transaction });
+
+    await priceLogService.recordCreate({
+      orderType: priceLogService.ORDER_TYPE.EXPERIMENT,
+      order: operation,
+      count: operation.billable_quantity,
+      operatorType: priceLogService.OPERATOR_TYPE.USER,
+      operatorId: userId,
+      transaction
+    });
 
     await transaction.commit();
     logger.info(`Experiment operation created by user: userId=${userId}, operationId=${operation.id}, sn=${orderSn}`);
@@ -385,6 +417,28 @@ const createExperimentOperation = async (userId, data) => {
     logger.error('Create experiment operation failed:', error);
     throw error;
   }
+};
+
+/**
+ * 实验代操作报价
+ * @param {Number} userId
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const quoteExperimentOperation = async (userId, data) => {
+  const input = data || {};
+  const quantity = Number(input.quantity);
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99999) {
+    throw new Error('动物数量必须是 1-99999 的整数');
+  }
+  const pricingService = require('../common/pricingService');
+  return pricingService.quoteExperiment({
+    operationContentId: input.operation_content_id,
+    animalTypeId: input.animal_type_id,
+    quantity,
+    userId,
+    timeSlots: input.time_slots || []
+  });
 };
 
 // ==================== 动物订购 ====================
@@ -910,6 +964,7 @@ const getOrderDetail = async (userId, type, orderId) => {
     orderData.status_text = statusTextMap[orderData.status] || '未知';
     // 调价说明仅管理端可见
     delete orderData.price_remark;
+    delete orderData.overtime_remark;
 
     return orderData;
   } catch (error) {
@@ -1647,6 +1702,7 @@ module.exports = {
   quoteAnimalOrder,
   createCageReservation,
   createExperimentOperation,
+  quoteExperimentOperation,
   createAnimalOrder,
   createReagentOrder,
   

@@ -61,6 +61,8 @@ db.CagePurpose = require('./CagePurpose')(sequelize);
 db.OperationContent = require('./OperationContent')(sequelize);
 db.ExperimentOperation = require('./ExperimentOperation')(sequelize);
 db.ExperimentTimeSlot = require('./ExperimentTimeSlot')(sequelize);
+db.ExperimentPrice = require('./ExperimentPrice')(sequelize);
+db.Holiday = require('./Holiday')(sequelize);
 
 // 动物订购模型
 db.AnimalBrand = require('./AnimalBrand')(sequelize);
@@ -138,6 +140,9 @@ db.ExperimentOperation.belongsTo(db.AnimalType, { foreignKey: 'animal_type_id', 
 db.ExperimentOperation.belongsTo(db.User, { foreignKey: 'user_id', as: 'user' });
 db.ExperimentOperation.belongsTo(db.Handler, { foreignKey: 'handler_id', as: 'handler' });
 db.ExperimentOperation.belongsTo(db.Administrator, { foreignKey: 'audit_by', as: 'auditBy' });
+
+db.ExperimentPrice.belongsTo(db.OperationContent, { foreignKey: 'operation_content_id', as: 'operation_content' });
+db.ExperimentPrice.belongsTo(db.AnimalType, { foreignKey: 'animal_type_id', as: 'animal_type' });
 
 // 动物订购关联
 db.AnimalVariety.belongsTo(db.AnimalBrand, { foreignKey: 'brand_id', as: 'brand' });

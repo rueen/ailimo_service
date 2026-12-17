@@ -80,6 +80,12 @@ module.exports = (sequelize) => {
       defaultValue: 100,
       comment: '动物订购折扣（%），100 表示无折扣，85 表示八五折'
     },
+    experiment_discount: {
+      type: DataTypes.DECIMAL(5, 2),
+      allowNull: false,
+      defaultValue: 100,
+      comment: '实验代操作折扣（%），100 表示无折扣，85 表示八五折'
+    },
     status: {
       type: DataTypes.TINYINT,
       defaultValue: 1,

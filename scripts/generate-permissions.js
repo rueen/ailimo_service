@@ -167,6 +167,17 @@ const PERMISSION_CONFIG = {
           { name: '删除操作内容', code: 'operation_content:delete' },
         ]
       },
+      // 操作价格
+      {
+        name: '操作价格',
+        code: 'experiment_price',
+        children: [
+          { name: '价格列表', code: 'experiment_price:list' },
+          { name: '新增价格', code: 'experiment_price:create' },
+          { name: '编辑价格', code: 'experiment_price:update' },
+          { name: '删除价格', code: 'experiment_price:delete' },
+        ]
+      },
       // 时间段管理
       {
         name: '时间段管理',
@@ -360,6 +371,14 @@ const PERMISSION_CONFIG = {
         ]
       },
       { name: '系统配置', code: 'system_config' },
+      {
+        name: '节假日',
+        code: 'holiday',
+        children: [
+          { name: '节假日列表', code: 'holiday:list' },
+          { name: '调整节假日', code: 'holiday:update' },
+        ]
+      },
     ]
   }
 };

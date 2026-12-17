@@ -55,6 +55,18 @@ const createExperimentOperation = async (req, res, next) => {
 };
 
 /**
+ * 实验代操作报价
+ */
+const quoteExperimentOperation = async (req, res, next) => {
+  try {
+    const quote = await orderService.quoteExperimentOperation(req.userId, req.body);
+    return response.success(res, quote);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
  * 动物订购报价（下单前预估价格）
  */
 const quoteAnimalOrder = async (req, res, next) => {
@@ -519,6 +531,7 @@ module.exports = {
   quoteEquipmentReservation,
   createCageReservation,
   createExperimentOperation,
+  quoteExperimentOperation,
   quoteAnimalOrder,
   createAnimalOrder,
   createReagentOrder,
