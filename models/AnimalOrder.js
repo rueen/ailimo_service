@@ -150,6 +150,34 @@ module.exports = (sequelize) => {
       allowNull: true,
       comment: '调价说明（仅管理端可见）'
     },
+    shipping_fee: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '运费快照（元/单）。NULL 表示历史订单未记录'
+    },
+    packaging_fee: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '包装费快照（元/单）。NULL 表示历史订单未记录'
+    },
+    fee_adjusted: {
+      type: DataTypes.TINYINT,
+      allowNull: false,
+      defaultValue: 0,
+      comment: '运费或包装费是否被管理员改过：0 否，1 是。两项里有一项为 1 时即为 1'
+    },
+    shipping_adjusted: {
+      type: DataTypes.TINYINT,
+      allowNull: false,
+      defaultValue: 0,
+      comment: '运费是否被管理员改过：0 否，1 是'
+    },
+    packaging_adjusted: {
+      type: DataTypes.TINYINT,
+      allowNull: false,
+      defaultValue: 0,
+      comment: '包装费是否被管理员改过：0 否，1 是'
+    },
     status: {
       type: DataTypes.TINYINT,
       defaultValue: 0,

@@ -143,6 +143,86 @@ const buildPriceSnapshot = (quote, manualAmount = null) => ({
 
 // ==================== 动物订购 ====================
 
+/** 全局默认运费、包装费缺失或非法时的回退值（元/单） */
+const DEFAULT_ANIMAL_FEE = 50;
+
+/** 系统配置键：默认运费 */
+const ANIMAL_SHIPPING_FEE_KEY = 'animal_shipping_fee';
+
+/** 系统配置键：默认包装费 */
+const ANIMAL_PACKAGING_FEE_KEY = 'animal_packaging_fee';
+
+/**
+ * 把配置里的金额解析成元。空值或非法值回退为 50。
+ * @param {*} value
+ * @returns {Number}
+ */
+const parseConfiguredFee = (value) => {
+  if (isBlank(value)) return DEFAULT_ANIMAL_FEE;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > 99999999.99) return DEFAULT_ANIMAL_FEE;
+  return fromCents(toCents(num));
+};
+
+/**
+ * 读取动物订购的全局默认运费和包装费
+ * @param {Object} [transaction] - 事务
+ * @returns {Promise<{shipping_fee: Number, packaging_fee: Number}>}
+ */
+const getAnimalFeeDefaults = async (transaction) => {
+  const configs = await db.SystemConfig.findAll({
+    where: { config_key: [ANIMAL_SHIPPING_FEE_KEY, ANIMAL_PACKAGING_FEE_KEY] },
+    transaction
+  });
+  const map = {};
+  configs.forEach((config) => {
+    map[config.config_key] = config.config_value;
+  });
+  return {
+    shipping_fee: parseConfiguredFee(map[ANIMAL_SHIPPING_FEE_KEY]),
+    packaging_fee: parseConfiguredFee(map[ANIMAL_PACKAGING_FEE_KEY])
+  };
+};
+
+/**
+ * 解析某一品系 + 规格的运费和包装费。
+ * 价格行该项有值就用该值，否则用全局默认。没有价格行时同样用全局默认。
+ * @param {Object|null} row - animal_prices 行，只需 shipping_fee、packaging_fee
+ * @param {{shipping_fee: Number, packaging_fee: Number}} defaults - 全局默认
+ * @returns {Object}
+ */
+const resolveAnimalFees = (row, defaults) => {
+  const shippingFromPrice = !!(row && !isBlank(row.shipping_fee));
+  const packagingFromPrice = !!(row && !isBlank(row.packaging_fee));
+  return {
+    shipping_fee: shippingFromPrice ? fromCents(toCents(row.shipping_fee)) : defaults.shipping_fee,
+    packaging_fee: packagingFromPrice ? fromCents(toCents(row.packaging_fee)) : defaults.packaging_fee,
+    shipping_fee_from_price: shippingFromPrice,
+    packaging_fee_from_price: packagingFromPrice
+  };
+};
+
+/**
+ * 按品系和规格解析下单时应写入的运费、包装费
+ * @param {Object} params
+ * @param {Number} [params.varietyId]
+ * @param {Number} [params.specificationId]
+ * @param {Object} [params.transaction]
+ * @returns {Promise<Object>}
+ */
+const resolveAnimalOrderFees = async ({ varietyId, specificationId, transaction } = {}) => {
+  const defaults = await getAnimalFeeDefaults(transaction);
+  if (!varietyId || !specificationId) {
+    return resolveAnimalFees(null, defaults);
+  }
+  const row = await db.AnimalPrice.findOne({
+    where: { variety_id: varietyId, specification_id: specificationId },
+    attributes: ['shipping_fee', 'packaging_fee'],
+    transaction
+  });
+  return resolveAnimalFees(row, defaults);
+};
+
 /**
  * 把价格目录中的金额规范成元，空值返回 null
  * @param {*} value
@@ -239,6 +319,7 @@ const calcAnimalPrice = ({ unitPrice, quantity, discountRate }) => {
  */
 const quoteAnimal = async ({ varietyId, specificationId, gender, quantity, userId, transaction }) => {
   const count = Number(quantity) || 0;
+  const feeDefaults = await getAnimalFeeDefaults(transaction);
 
   let discountRate = NO_DISCOUNT;
   if (userId) {
@@ -256,7 +337,8 @@ const quoteAnimal = async ({ varietyId, specificationId, gender, quantity, userI
     return {
       ...calcAnimalPrice({ unitPrice: null, quantity: count, discountRate }),
       price_note: null,
-      hint: '请选择品系、规格和性别'
+      hint: '请选择品系、规格和性别',
+      ...resolveAnimalFees(null, feeDefaults)
     };
   }
 
@@ -285,7 +367,8 @@ const quoteAnimal = async ({ varietyId, specificationId, gender, quantity, userI
       discountRate
     }),
     price_note: resolved.note,
-    hint: resolved.hint
+    hint: resolved.hint,
+    ...resolveAnimalFees(row, feeDefaults)
   };
 };
 
@@ -792,6 +875,10 @@ module.exports = {
   quoteEquipment,
   calcAnimalPrice,
   quoteAnimal,
+  getAnimalFeeDefaults,
+  resolveAnimalOrderFees,
+  ANIMAL_SHIPPING_FEE_KEY,
+  ANIMAL_PACKAGING_FEE_KEY,
   buildPriceSnapshot,
   calcExperimentOperationPrice,
   calcExperimentOvertime,

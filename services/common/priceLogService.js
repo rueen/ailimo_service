@@ -10,7 +10,7 @@
  * 日志须与订单写入处于同一事务，保证“有改价必有日志”。
  */
 const db = require('../../models');
-const { isBlank } = require('../../utils/money');
+const { isBlank, toCents, fromCents } = require('../../utils/money');
 
 /** 业务类型 */
 const ORDER_TYPE = {
@@ -76,6 +76,14 @@ const pickSnapshot = (order, count) => {
     snapshot.overtime_manual_amount = toNumberOrNull(source.overtime_manual_amount);
     snapshot.overtime_detail = source.overtime_detail || null;
   }
+  if (source && ('shipping_fee' in source || 'packaging_fee' in source)) {
+    snapshot.shipping_fee = toNumberOrNull(source.shipping_fee);
+    snapshot.packaging_fee = toNumberOrNull(source.packaging_fee);
+  }
+  if (source && ('shipping_adjusted' in source || 'packaging_adjusted' in source)) {
+    snapshot.shipping_adjusted = Number(source.shipping_adjusted) === 1 ? 1 : 0;
+    snapshot.packaging_adjusted = Number(source.packaging_adjusted) === 1 ? 1 : 0;
+  }
   return snapshot;
 };
 
@@ -114,6 +122,97 @@ const overtimeSignature = (detail) => {
 
 const hasOvertime = (snapshot) => snapshot && Object.prototype.hasOwnProperty.call(snapshot, 'overtime_calculated');
 
+/**
+ * 快照是否带动物订购的运费、包装费
+ * @param {Object} snapshot
+ * @returns {Boolean}
+ */
+const hasAnimalFees = (snapshot) => snapshot && Object.prototype.hasOwnProperty.call(snapshot, 'shipping_fee');
+
+/**
+ * 运费或包装费是否变化
+ * @param {Object} before
+ * @param {Object} after
+ * @returns {Boolean}
+ */
+const animalFeesDiffer = (before, after) => (
+  hasAnimalFees(before) && hasAnimalFees(after) && (
+    feeAmountDiffers(before, after, 'shipping_fee') || feeAmountDiffers(before, after, 'packaging_fee')
+  )
+);
+
+/**
+ * 运费或包装费的调价标记是否变化
+ * @param {Object} before
+ * @param {Object} after
+ * @returns {Boolean}
+ */
+const animalFlagsDiffer = (before, after) => (
+  Number(before?.shipping_adjusted) !== Number(after?.shipping_adjusted)
+  || Number(before?.packaging_adjusted) !== Number(after?.packaging_adjusted)
+);
+
+/**
+ * 金额没变，但这笔费用这次被记成了调价
+ * @param {Object} before
+ * @param {Object} after
+ * @param {String} feeKey
+ * @param {String} flagKey
+ * @returns {Boolean}
+ */
+const feeKeptAsAdjustment = (before, after, feeKey, flagKey) => (
+  !feeAmountDiffers(before, after, feeKey)
+  && Number(before?.[flagKey]) !== 1
+  && Number(after?.[flagKey]) === 1
+);
+
+/**
+ * 某一项费用的金额是否变化。空和空视为相同。
+ * @param {Object} before
+ * @param {Object} after
+ * @param {String} key
+ * @returns {Boolean}
+ */
+const feeAmountDiffers = (before, after, key) => {
+  if (!hasAnimalFees(before) || !hasAnimalFees(after)) return false;
+  const left = before[key];
+  const right = after[key];
+  if (isBlank(left) && isBlank(right)) return false;
+  if (isBlank(left) || isBlank(right)) return true;
+  return toCents(left) !== toCents(right);
+};
+
+/**
+ * 这项费用的变化是否算管理员手动调价。
+ * 金额变了且调价标记为 1，或金额没变但这次被记成调价，都算手动调价。
+ * 旧快照没有调价标记时，金额变了就按手动调价处理。
+ * @param {Object} before
+ * @param {Object} after
+ * @param {String} feeKey
+ * @param {String} flagKey
+ * @returns {Boolean}
+ */
+const feeChangeIsManual = (before, after, feeKey, flagKey) => {
+  const amountChanged = feeAmountDiffers(before, after, feeKey);
+  const beforeFlag = Number(before?.[flagKey]) === 1;
+  const afterFlag = Number(after?.[flagKey]) === 1;
+  if (!amountChanged && beforeFlag === afterFlag) return false;
+  if (!after || after[flagKey] === undefined) return amountChanged;
+  return afterFlag && (amountChanged || !beforeFlag);
+};
+
+/**
+ * 动物订单应付合计。订购金额未定价时为 null。没有运费字段的快照返回 null。
+ * @param {Object|null} snapshot
+ * @returns {Number|null}
+ */
+const payableAmount = (snapshot) => {
+  if (!hasAnimalFees(snapshot) || isBlank(snapshot.amount)) return null;
+  const shipping = isBlank(snapshot.shipping_fee) ? 0 : toCents(snapshot.shipping_fee);
+  const packaging = isBlank(snapshot.packaging_fee) ? 0 : toCents(snapshot.packaging_fee);
+  return fromCents(toCents(snapshot.amount) + shipping + packaging);
+};
+
 const isSameSnapshot = (a, b) => (
   SNAPSHOT_FIELDS.every(field => a[field] === b[field])
   && readCount(a) === readCount(b)
@@ -121,6 +220,9 @@ const isSameSnapshot = (a, b) => (
     a.overtime_calculated === b.overtime_calculated
     && a.overtime_manual_amount === b.overtime_manual_amount
     && overtimeSignature(a.overtime_detail) === overtimeSignature(b.overtime_detail)
+  ))
+  && (!hasAnimalFees(a) && !hasAnimalFees(b) || (
+    !animalFeesDiffer(a, b) && !animalFlagsDiffer(a, b)
   ))
 );
 
@@ -143,10 +245,12 @@ const calcDetailText = (s) => {
 const resolveAction = (before, after) => {
   const manualChanged = before.manual_amount !== after.manual_amount
     || before.overtime_manual_amount !== after.overtime_manual_amount;
-  if (!manualChanged) return ACTION.RECALCULATE;
+  const shippingManual = feeChangeIsManual(before, after, 'shipping_fee', 'shipping_adjusted');
+  const packagingManual = feeChangeIsManual(before, after, 'packaging_fee', 'packaging_adjusted');
+  if (!manualChanged && !shippingManual && !packagingManual) return ACTION.RECALCULATE;
   const hadManual = !isBlank(before.manual_amount) || !isBlank(before.overtime_manual_amount);
   const hasManual = !isBlank(after.manual_amount) || !isBlank(after.overtime_manual_amount);
-  if (hadManual && !hasManual) return ACTION.CLEAR_ADJUST;
+  if (manualChanged && hadManual && !hasManual && !shippingManual && !packagingManual) return ACTION.CLEAR_ADJUST;
   return ACTION.ADJUST;
 };
 
@@ -176,7 +280,11 @@ const buildDescription = (action, before, after, reasonChange) => {
     } else if (!isBlank(after.manual_amount)) {
       text += `；调整金额 ${money(after.manual_amount)}`;
     }
-    return `${text}；订单金额 ${money(after.amount)}`;
+    if (hasAnimalFees(after)) {
+      text += `；运费 ${money(after.shipping_fee)}；包装费 ${money(after.packaging_fee)}`;
+    }
+    const payable = payableAmount(after);
+    return `${text}；订单金额 ${money(after.amount)}${payable === null ? '' : `；应付合计 ${money(payable)}`}`;
   }
 
   const parts = [];
@@ -189,7 +297,7 @@ const buildDescription = (action, before, after, reasonChange) => {
       if (before.overtime_manual_amount !== after.overtime_manual_amount) {
         parts.push(`加班费调整 ${money(effectiveFee(before.overtime_manual_amount, before.overtime_calculated))} → ${money(effectiveFee(after.overtime_manual_amount, after.overtime_calculated))}`);
       }
-    } else {
+    } else if (before.manual_amount !== after.manual_amount) {
       parts.push(`调整金额 ${money(before.manual_amount)} → ${money(after.manual_amount)}`);
     }
   } else if (action === ACTION.CLEAR_ADJUST) {
@@ -213,7 +321,24 @@ const buildDescription = (action, before, after, reasonChange) => {
   } else if (overtimeOrder && before.overtime_calculated !== after.overtime_calculated) {
     parts.push(`加班费 ${money(before.overtime_calculated)} → ${money(after.overtime_calculated)}`);
   }
+  if (hasAnimalFees(before) || hasAnimalFees(after)) {
+    if (feeAmountDiffers(before, after, 'shipping_fee')) {
+      parts.push(`运费 ${money(before.shipping_fee)} → ${money(after.shipping_fee)}`);
+    } else if (feeKeptAsAdjustment(before, after, 'shipping_fee', 'shipping_adjusted')) {
+      parts.push(`运费保持 ${money(after.shipping_fee)}，按调价保留`);
+    }
+    if (feeAmountDiffers(before, after, 'packaging_fee')) {
+      parts.push(`包装费 ${money(before.packaging_fee)} → ${money(after.packaging_fee)}`);
+    } else if (feeKeptAsAdjustment(before, after, 'packaging_fee', 'packaging_adjusted')) {
+      parts.push(`包装费保持 ${money(after.packaging_fee)}，按调价保留`);
+    }
+  }
   parts.push(`订单金额 ${money(before.amount)} → ${money(after.amount)}`);
+  const beforePayable = payableAmount(before);
+  const afterPayable = payableAmount(after);
+  if (beforePayable !== null || afterPayable !== null) {
+    parts.push(`应付合计 ${money(beforePayable)} → ${money(afterPayable)}`);
+  }
   // 实验代操作的说明由时间线单独展示，避免和正文里的「调价说明」重复
   if (reasonChange && !overtimeOrder) {
     parts.push(`调价说明 ${reasonChange.from || '无'} → ${reasonChange.to || '无'}`);

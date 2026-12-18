@@ -82,7 +82,9 @@ INSERT INTO `experiment_time_slots` (`start_time`, `end_time`, `description`, `s
 INSERT INTO `system_configs` (`config_key`, `config_value`, `description`, `created_at`, `updated_at`) VALUES
 ('equipment_advance_days', '7', '设备预约提前预约天数（单位：天）', NOW(), NOW()),
 ('cage_advance_days', '7', '笼位预约提前预约天数（单位：天）', NOW(), NOW()),
-('experiment_advance_days', '7', '实验代操作提前预约天数（单位：天）', NOW(), NOW());
+('experiment_advance_days', '7', '实验代操作提前预约天数（单位：天）', NOW(), NOW()),
+('animal_shipping_fee', '50', '动物订购默认运费（元/单）。品系和规格未单独设置时使用', NOW(), NOW()),
+('animal_packaging_fee', '50', '动物订购默认包装费（元/单）。品系和规格未单独设置时使用', NOW(), NOW());
 
 -- ==================== 7. 默认公司信息 ====================
 INSERT INTO `company_info` (`id`, `content`, `created_at`, `updated_at`) VALUES (

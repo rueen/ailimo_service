@@ -539,6 +539,11 @@ const createAnimalOrder = async (userId, data) => {
       need_ear_tag: input.need_ear_tag ? 1 : 0,
       remark: input.remark,
       ...pricingService.buildPriceSnapshot(quote),
+      shipping_fee: quote.shipping_fee,
+      packaging_fee: quote.packaging_fee,
+      shipping_adjusted: 0,
+      packaging_adjusted: 0,
+      fee_adjusted: 0,
       user_id: userId,
       order_sn: orderSn,
       status: 0,
@@ -864,6 +869,8 @@ const formatOrderForList = (order, type, typeConfig) => {
     status_text: statusTextMap[orderData.status] || '未知',
     // 订单金额：未接入计价的业务或历史订单为 null
     amount: orderData.amount ?? null,
+    shipping_fee: type === 'animal' ? (orderData.shipping_fee ?? null) : undefined,
+    packaging_fee: type === 'animal' ? (orderData.packaging_fee ?? null) : undefined,
     created_at: orderData.created_at
   };
 };

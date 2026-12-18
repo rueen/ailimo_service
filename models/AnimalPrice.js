@@ -49,6 +49,16 @@ module.exports = (sequelize) => {
       type: DataTypes.STRING(200),
       allowNull: true,
       comment: '价格备注（如周龄加价说明，不参与自动计价）'
+    },
+    shipping_fee: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '运费（元/单）。NULL 表示跟随全局默认'
+    },
+    packaging_fee: {
+      type: DataTypes.DECIMAL(10, 2),
+      allowNull: true,
+      comment: '包装费（元/单）。NULL 表示跟随全局默认'
     }
   }, {
     tableName: 'animal_prices',

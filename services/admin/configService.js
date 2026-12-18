@@ -3,6 +3,14 @@
  */
 const db = require('../../models');
 const logger = require('../../config/logger');
+const { parseAmount } = require('../../utils/money');
+const { ANIMAL_SHIPPING_FEE_KEY, ANIMAL_PACKAGING_FEE_KEY } = require('../common/pricingService');
+
+/** 必须按金额校验的配置键 */
+const MONEY_CONFIG_LABELS = {
+  [ANIMAL_SHIPPING_FEE_KEY]: '默认运费',
+  [ANIMAL_PACKAGING_FEE_KEY]: '默认包装费'
+};
 
 /**
  * 获取所有系统配置
@@ -50,8 +58,17 @@ const updateConfig = async (key, value) => {
       throw new Error('配置项不存在');
     }
 
-    await config.update({ config_value: value });
-    logger.info(`Config updated: key=${key}, value=${value}`);
+    let nextValue = value;
+    if (MONEY_CONFIG_LABELS[key]) {
+      const amount = parseAmount(value, MONEY_CONFIG_LABELS[key]);
+      if (amount === null) {
+        throw new Error(`${MONEY_CONFIG_LABELS[key]}不能为空`);
+      }
+      nextValue = Number(amount).toFixed(2);
+    }
+
+    await config.update({ config_value: nextValue });
+    logger.info(`Config updated: key=${key}, value=${nextValue}`);
   } catch (error) {
     logger.error(`Update config failed: key=${key}`, error);
     throw error;

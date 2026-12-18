@@ -7,7 +7,81 @@ const { Op } = require('sequelize');
 const pricingService = require('../common/pricingService');
 const priceLogService = require('../common/priceLogService');
 const { validator } = require('../../utils');
-const { parseAmount, isBlank } = require('../../utils/money');
+const { parseAmount, isBlank, toCents } = require('../../utils/money');
+
+/**
+ * 取订单运费或包装费。未传或留空时使用报价解析值，0 表示免这项费用。
+ * 用于新建订单。
+ * @param {Object} input - 请求体
+ * @param {String} key - 字段名
+ * @param {String} label - 错误提示用的名称
+ * @param {Number} fallback - 报价解析出的金额
+ * @returns {Number}
+ */
+const resolveSubmittedFee = (input, key, label, fallback) => {
+  if (!(key in input) || isBlank(input[key])) return fallback;
+  return parseAmount(input[key], label);
+};
+
+/**
+ * 编辑订单时读取运费或包装费。留空表示这笔订单不记录该项费用。
+ * @param {Object} input - 请求体
+ * @param {String} key - 字段名
+ * @param {String} label - 错误提示用的名称
+ * @returns {Number|null}
+ */
+const readOptionalFee = (input, key, label) => {
+  if (!(key in input) || isBlank(input[key])) return null;
+  return parseAmount(input[key], label);
+};
+
+/**
+ * 换规格后仍提交原来的金额，且这个金额不是新规格的默认费用。
+ * 这是管理员把费用改回原订单金额，要记成调价并保留说明。
+ * @param {Number|String|null} nextFee
+ * @param {Number|String|null} previousFee
+ * @param {Number} previousFlag
+ * @param {Number|String|null} resolvedFee
+ * @param {Boolean} specChanged
+ * @returns {Boolean}
+ */
+const keptOldFeeOnNewSpec = (nextFee, previousFee, previousFlag, resolvedFee, specChanged) => (
+  !!specChanged
+  && Number(previousFlag) !== 1
+  && !isBlank(nextFee)
+  && sameFee(nextFee, previousFee)
+  && toCents(nextFee) !== toCents(resolvedFee)
+);
+
+/**
+ * 保存后这项费用的调价标记。
+ * 金额没变时保留原标记。换规格后把未调价的费用改回原订单金额，也算调价。
+ * 金额变了：清空已记录的费用，或与当前默认不同，都算调价。
+ * @param {Number|String|null} nextFee
+ * @param {Number|String|null} previousFee
+ * @param {Number} previousFlag
+ * @param {Number|String|null} resolvedFee
+ * @param {Boolean} specChanged
+ * @returns {Number}
+ */
+const nextFeeFlag = (nextFee, previousFee, previousFlag, resolvedFee, specChanged) => {
+  if (keptOldFeeOnNewSpec(nextFee, previousFee, previousFlag, resolvedFee, specChanged)) return 1;
+  if (sameFee(nextFee, previousFee)) return Number(previousFlag) === 1 ? 1 : 0;
+  if (isBlank(nextFee)) return isBlank(previousFee) ? 0 : 1;
+  return toCents(nextFee) !== toCents(resolvedFee) ? 1 : 0;
+};
+
+/**
+ * 两项费用是否相同。空和空相同，空和数字不同。
+ * @param {Number|String|null} left
+ * @param {Number|String|null} right
+ * @returns {Boolean}
+ */
+const sameFee = (left, right) => {
+  if (isBlank(left) && isBlank(right)) return true;
+  if (isBlank(left) || isBlank(right)) return false;
+  return toCents(left) === toCents(right);
+};
 
 /**
  * 规范化调价说明：去除首尾空白，空白视为未填写
@@ -322,10 +396,6 @@ const createOrder = async (data, adminId = null) => {
   try {
     const input = data || {};
     const manualAmount = parseAmount(input.manual_amount, '调整金额');
-    const priceRemark = manualAmount === null ? null : normalizePriceRemark(input.price_remark);
-    if (manualAmount !== null && !priceRemark) {
-      throw new Error('填写调整金额时必须填写调价说明');
-    }
     if (!input.user_id) {
       throw new Error('请选择用户');
     }
@@ -359,6 +429,19 @@ const createOrder = async (data, adminId = null) => {
       transaction
     });
 
+    const shippingFee = resolveSubmittedFee(input, 'shipping_fee', '运费', quote.shipping_fee);
+    const packagingFee = resolveSubmittedFee(input, 'packaging_fee', '包装费', quote.packaging_fee);
+
+    const shippingAdjusted = toCents(shippingFee) !== toCents(quote.shipping_fee) ? 1 : 0;
+    const packagingAdjusted = toCents(packagingFee) !== toCents(quote.packaging_fee) ? 1 : 0;
+    const feeManuallySet = shippingAdjusted === 1 || packagingAdjusted === 1;
+    const priceRemark = (manualAmount !== null || feeManuallySet)
+      ? normalizePriceRemark(input.price_remark)
+      : null;
+    if ((manualAmount !== null || feeManuallySet) && !priceRemark) {
+      throw new Error('调整订购金额、运费或包装费时必须填写调价说明');
+    }
+
     const order = await db.AnimalOrder.create({
       brand_id: input.brand_id,
       variety_id: input.variety_id,
@@ -380,6 +463,11 @@ const createOrder = async (data, adminId = null) => {
       remark: input.remark,
       ...pricingService.buildPriceSnapshot(quote, manualAmount),
       price_remark: priceRemark,
+      shipping_fee: shippingFee,
+      packaging_fee: packagingFee,
+      shipping_adjusted: shippingAdjusted,
+      packaging_adjusted: packagingAdjusted,
+      fee_adjusted: (shippingAdjusted || packagingAdjusted) ? 1 : 0,
       order_sn: orderSn,
       status: 0,
       source: adminId ? ORDER_SOURCE.ADMIN : ORDER_SOURCE.USER,
@@ -476,15 +564,11 @@ const updateOrder = async (id, data, adminId = null) => {
       Number(userId) !== Number(order.user_id);
 
     const beforeRemark = order.price_remark;
-    let priceRemark = null;
-    if (manualAmount !== null) {
-      priceRemark = normalizePriceRemark('price_remark' in input ? input.price_remark : beforeRemark);
-      if (!priceRemark) {
-        throw new Error('有调整金额时必须填写调价说明');
-      }
-    }
-    updates.price_remark = priceRemark;
-
+    const resolvedFees = await pricingService.resolveAnimalOrderFees({
+      varietyId,
+      specificationId,
+      transaction
+    });
     const quote = priceFactorsChanged
       ? await pricingService.quoteAnimal({
         varietyId,
@@ -501,6 +585,59 @@ const updateOrder = async (id, data, adminId = null) => {
         calculated_amount: order.calculated_amount
       };
     Object.assign(updates, pricingService.buildPriceSnapshot(quote, manualAmount));
+    const nextShippingFee = 'shipping_fee' in input
+      ? readOptionalFee(input, 'shipping_fee', '运费')
+      : order.shipping_fee;
+    const nextPackagingFee = 'packaging_fee' in input
+      ? readOptionalFee(input, 'packaging_fee', '包装费')
+      : order.packaging_fee;
+    if ('shipping_fee' in input) updates.shipping_fee = nextShippingFee;
+    if ('packaging_fee' in input) updates.packaging_fee = nextPackagingFee;
+    const specChanged = Number(varietyId) !== Number(order.variety_id)
+      || Number(specificationId) !== Number(order.specification_id);
+    const nextShippingFlag = nextFeeFlag(
+      nextShippingFee,
+      order.shipping_fee,
+      order.shipping_adjusted,
+      resolvedFees.shipping_fee,
+      specChanged
+    );
+    const nextPackagingFlag = nextFeeFlag(
+      nextPackagingFee,
+      order.packaging_fee,
+      order.packaging_adjusted,
+      resolvedFees.packaging_fee,
+      specChanged
+    );
+    updates.shipping_adjusted = nextShippingFlag;
+    updates.packaging_adjusted = nextPackagingFlag;
+    updates.fee_adjusted = (nextShippingFlag || nextPackagingFlag) ? 1 : 0;
+
+    const shippingManuallyChanged = keptOldFeeOnNewSpec(
+      nextShippingFee,
+      order.shipping_fee,
+      order.shipping_adjusted,
+      resolvedFees.shipping_fee,
+      specChanged
+    ) || (!sameFee(nextShippingFee, order.shipping_fee) && nextShippingFlag === 1);
+    const packagingManuallyChanged = keptOldFeeOnNewSpec(
+      nextPackagingFee,
+      order.packaging_fee,
+      order.packaging_adjusted,
+      resolvedFees.packaging_fee,
+      specChanged
+    ) || (!sameFee(nextPackagingFee, order.packaging_fee) && nextPackagingFlag === 1);
+    const needsPriceRemark = manualAmount !== null || shippingManuallyChanged || packagingManuallyChanged;
+    let priceRemark = null;
+    if (needsPriceRemark) {
+      priceRemark = normalizePriceRemark('price_remark' in input ? input.price_remark : beforeRemark);
+      if (!priceRemark) {
+        throw new Error('调整订购金额、运费或包装费时必须填写调价说明');
+      }
+    } else if (nextShippingFlag || nextPackagingFlag) {
+      priceRemark = beforeRemark;
+    }
+    updates.price_remark = priceRemark;
 
     await order.update(updates, { transaction });
 
@@ -1374,7 +1511,9 @@ const buildPricePayload = async (data) => {
     price: split ? null : parseAmount(data.price, '单价'),
     female_price: split ? parseAmount(data.female_price, '雌性单价') : null,
     male_price: split ? parseAmount(data.male_price, '雄性单价') : null,
-    price_note: normalizePriceText(data.price_note)
+    price_note: normalizePriceText(data.price_note),
+    shipping_fee: parseAmount(data.shipping_fee, '运费'),
+    packaging_fee: parseAmount(data.packaging_fee, '包装费')
   };
 };
 
@@ -1428,6 +1567,78 @@ const updatePrice = async (id, data) => {
     logger.info(`Animal price updated: id=${id}`);
   } catch (error) {
     logger.error(`Update animal price failed: id=${id}`, error);
+    throw error;
+  }
+};
+
+/**
+ * 写入或更新一条系统配置
+ * @param {String} key - 配置键
+ * @param {Number} amount - 金额（元）
+ * @param {String} description - 配置描述
+ * @returns {Promise<void>}
+ */
+const upsertFeeConfig = async (key, amount, description, transaction) => {
+  const value = Number(amount).toFixed(2);
+  const config = await db.SystemConfig.findOne({ where: { config_key: key }, transaction });
+  if (!config) {
+    await db.SystemConfig.create({
+      config_key: key,
+      config_value: value,
+      description
+    }, { transaction });
+    return;
+  }
+  await config.update({ config_value: value }, { transaction });
+};
+
+/**
+ * 获取动物订购全局默认运费和包装费
+ * @returns {Promise<{shipping_fee: Number, packaging_fee: Number}>}
+ */
+const getFeeConfig = async () => {
+  try {
+    return await pricingService.getAnimalFeeDefaults();
+  } catch (error) {
+    logger.error('Get animal fee config failed:', error);
+    throw error;
+  }
+};
+
+/**
+ * 更新动物订购全局默认运费和包装费
+ * @param {Object} data
+ * @param {Number} data.shipping_fee
+ * @param {Number} data.packaging_fee
+ * @returns {Promise<{shipping_fee: Number, packaging_fee: Number}>}
+ */
+const updateFeeConfig = async (data) => {
+  const transaction = await db.sequelize.transaction();
+  try {
+    const input = data || {};
+    const shippingFee = parseAmount(input.shipping_fee, '默认运费');
+    const packagingFee = parseAmount(input.packaging_fee, '默认包装费');
+    if (shippingFee === null || packagingFee === null) {
+      throw new Error('请填写默认运费和默认包装费');
+    }
+    await upsertFeeConfig(
+      pricingService.ANIMAL_SHIPPING_FEE_KEY,
+      shippingFee,
+      '动物订购默认运费（元/单）。品系和规格未单独设置时使用',
+      transaction
+    );
+    await upsertFeeConfig(
+      pricingService.ANIMAL_PACKAGING_FEE_KEY,
+      packagingFee,
+      '动物订购默认包装费（元/单）。品系和规格未单独设置时使用',
+      transaction
+    );
+    await transaction.commit();
+    logger.info(`Animal fee config updated: shipping=${shippingFee}, packaging=${packagingFee}`);
+    return { shipping_fee: shippingFee, packaging_fee: packagingFee };
+  } catch (error) {
+    await transaction.rollback();
+    logger.error('Update animal fee config failed:', error);
     throw error;
   }
 };
@@ -1497,5 +1708,7 @@ module.exports = {
   getPriceList,
   createPrice,
   updatePrice,
-  deletePrice
+  deletePrice,
+  getFeeConfig,
+  updateFeeConfig
 };

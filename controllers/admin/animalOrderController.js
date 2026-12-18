@@ -482,6 +482,30 @@ const updatePrice = async (req, res, next) => {
 };
 
 /**
+ * 获取动物订购全局默认运费和包装费
+ */
+const getFeeConfig = async (req, res, next) => {
+  try {
+    const config = await animalOrderService.getFeeConfig();
+    return response.success(res, config);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * 更新动物订购全局默认运费和包装费
+ */
+const updateFeeConfig = async (req, res, next) => {
+  try {
+    const config = await animalOrderService.updateFeeConfig(req.body);
+    return response.success(res, config, '更新成功');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
  * 删除订购价格
  */
 const deletePrice = async (req, res, next) => {
@@ -539,5 +563,7 @@ module.exports = {
   getPriceList,
   createPrice,
   updatePrice,
-  deletePrice
+  deletePrice,
+  getFeeConfig,
+  updateFeeConfig
 };

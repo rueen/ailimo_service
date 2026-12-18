@@ -454,7 +454,9 @@ const sumAnimalAmountByUser = (startDate, endDate) => {
   return db.AnimalOrder.findAll({
     attributes: [
       'user_id',
-      [sequelize.fn('SUM', sequelize.fn('IFNULL', sequelize.col('amount'), 0)), 'amount']
+      [sequelize.literal(
+        'SUM(CASE WHEN amount IS NULL THEN 0 ELSE amount + IFNULL(shipping_fee, 0) + IFNULL(packaging_fee, 0) END)'
+      ), 'amount']
     ],
     where: {
       status: { [Op.in]: COUNTED_ORDER_STATUSES },

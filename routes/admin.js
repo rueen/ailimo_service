@@ -215,6 +215,8 @@ router.put('/animal-requirements/:id', adminAuth, permission('animal_requirement
 router.delete('/animal-requirements/:id', adminAuth, permission('animal_requirement:delete'), animalOrderController.deleteRequirement);
 
 // 动物订购价格
+router.get('/animal-fee-config', adminAuth, permission('animal_price:list'), animalOrderController.getFeeConfig);
+router.put('/animal-fee-config', adminAuth, permission('animal_price:update'), animalOrderController.updateFeeConfig);
 router.get('/animal-prices', adminAuth, permission('animal_price:list'), animalOrderController.getPriceList);
 router.post('/animal-prices', adminAuth, permission('animal_price:create'), animalOrderController.createPrice);
 router.put('/animal-prices/:id', adminAuth, permission('animal_price:update'), animalOrderController.updatePrice);
